@@ -343,6 +343,11 @@ class ProductivityCollector(BaseCollector):
         self._steady_interval_s: float | None = None
         self._retry_delay_s = _RETRY_INITIAL_S
         self._identity_cache: dict[str, str] = {}
+        # path -> ((HEAD short sha, UTC date), parsed commits). The numstat
+        # sweep depends only on HEAD's history and on the 30-day window, so a
+        # path whose HEAD did not move reuses its result. The date in the key
+        # re-sweeps once a day so commits age out of the window.
+        self._numstat_cache: dict[str, tuple[tuple[str, str], list[dict]]] = {}
 
     async def collect(self) -> dict:
         if self._steady_interval_s is None:
@@ -399,22 +404,37 @@ class ProductivityCollector(BaseCollector):
         chosen = [pick_representative(g) for g in groups.values()] + linked
         chosen_path_by_repo = {(w.get("repo") or w["path"]): w["path"] for w in chosen}
 
-        async def bound(w: dict):
-            async with sem:
-                return await _git_log_numstat(w["path"], self.since, self.git_timeout_s)
+        now = datetime.now(UTC)
+        today = now.strftime("%Y-%m-%d")
+        for gone in self._numstat_cache.keys() - {w["path"] for w in chosen}:
+            del self._numstat_cache[gone]
 
-        outputs = await asyncio.gather(*(bound(w) for w in chosen))
+        def cache_key(w: dict) -> tuple[str, str] | None:
+            return (w["head"], today) if w.get("head") else None
+
+        async def bound(w: dict):
+            key = cache_key(w)
+            hit = self._numstat_cache.get(w["path"])
+            if key is not None and hit is not None and hit[0] == key:
+                return hit[1]
+            async with sem:
+                output = await _git_log_numstat(w["path"], self.since, self.git_timeout_s)
+            if not output:
+                self._numstat_cache.pop(w["path"], None)
+                return None
+            commits = parse_log_numstat(output)
+            if key is not None:
+                self._numstat_cache[w["path"]] = (key, commits)
+            return commits
+
+        results = await asyncio.gather(*(bound(w) for w in chosen))
 
         commits_by_repo: dict[str, list[dict]] = {}
-        for w, output in zip(chosen, outputs, strict=True):
-            if not output:
-                continue
-            repo = w.get("repo") or w["path"]
-            commits = parse_log_numstat(output)
+        for w, commits in zip(chosen, results, strict=True):
             if commits:
+                repo = w.get("repo") or w["path"]
                 commits_by_repo.setdefault(repo, []).extend(commits)
 
-        now = datetime.now(UTC)
         included_commits, excluded_commits = split_commits_by_exclusion(commits_by_repo, self.excluded_repos)
         local_all = aggregate_commits(commits_by_repo, now)
         local_excluding = aggregate_commits(included_commits, now)

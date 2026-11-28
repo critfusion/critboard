@@ -568,3 +568,36 @@ async def test_productivity_collector_custom_excluded_repos_pattern(tmp_path):
     prod = ctx.latest_productivity
     assert prod["excluding_fixtures"]["commits_7d"] == 0
     assert prod["fixtures"]["commits_7d"] == 2
+
+
+@pytest.mark.asyncio
+async def test_productivity_numstat_sweep_skips_repos_whose_head_did_not_move(tmp_path, monkeypatch):
+    import critdash.collectors.productivity as prod
+
+    repo = tmp_path / "repo1"
+    repo.mkdir()
+    _init_repo(repo)
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    calls = []
+    real = prod._git_log_numstat
+
+    async def spy(path, since, timeout):
+        calls.append(path)
+        return await real(path, since, timeout)
+
+    monkeypatch.setattr(prod, "_git_log_numstat", spy)
+    wt = {"path": str(repo), "repo": "repo1", "host": "localhost", "head": head}
+    ctx = _FakeCtx([wt])
+    collector = ProductivityCollector(ctx=ctx, store=None, host="localhost")
+    await collector.collect()
+    first = dict(ctx.latest_productivity)
+    await collector.collect()
+    assert len(calls) == 1  # second tick reused the cached sweep
+    assert ctx.latest_productivity == first
+    assert first["commits_7d"] == 2
+
+    wt["head"] = "moved00"  # HEAD moved: sweep again
+    await collector.collect()
+    assert len(calls) == 2
