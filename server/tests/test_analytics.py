@@ -411,3 +411,25 @@ async def test_local_analytics_ingest_skips_subagent_files(tmp_path, tmp_store):
 
     uuids = [r["uuid"] for r in tmp_store._conn.execute("SELECT uuid FROM tool_call_events").fetchall()]
     assert uuids == ["u-main"]
+
+
+@pytest.mark.asyncio
+async def test_ingest_unchanged_files_write_nothing_and_new_data_commits_once(tmp_path, tmp_store):
+    import json
+
+    proj = tmp_path / "p"
+    proj.mkdir()
+    for i in range(4):
+        (proj / f"s{i}.jsonl").write_text(
+            json.dumps(_assistant_tool_use(f"u{i}", "2026-10-01T10:00:00Z", f"t{i}", "Bash")) + "\n"
+        )
+    c = AnalyticsCollector(store=tmp_store, host="localhost", projects_glob=str(tmp_path / "*" / "*.jsonl"))
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(lambda sql: seen.append(sql.split(None, 1)[0].upper()))
+    await c._ingest()
+    assert seen.count("COMMIT") == 2  # the tool events, then every offset in one transaction
+    seen.clear()
+    changes = tmp_store._conn.total_changes
+    await c._ingest()
+    assert [k for k in seen if k != "SELECT"] == []  # only the one offsets read
+    assert tmp_store._conn.total_changes == changes

@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -989,27 +990,24 @@ async def test_collect_keeps_the_event_loop_responsive_while_rollups_run(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_ingest_inserts_rows_before_the_offset_advances(tmp_path, tmp_store, monkeypatch):
-    """Crash safety: a stop after the insert but before the offset save must
-    re-read the file (rows deduped), and a stop before the insert must not
-    leave the offset past rows that were never stored."""
+async def test_ingest_rows_and_offsets_commit_together(tmp_path, tmp_store, monkeypatch):
+    """Crash safety: rows and their offsets share one transaction. A failure
+    on the offset write rolls the rows back too, so the offset can never sit
+    past rows that were not stored, and the rerun loses nothing."""
     lines = [_assistant_line("m1", "2026-10-01T10:00:00.000Z"),
              _assistant_line("m2", "2026-10-01T10:01:00.000Z")]
     glob_ = _make_tree(tmp_path, main_lines=lines)
     path = str(tmp_path / PROJ_DIR / f"{PARENT}.jsonl")
 
-    def boom(*a, **k):
-        raise RuntimeError("stop")
-
     with monkeypatch.context() as m:
-        m.setattr(tmp_store, "set_offset", boom)
-        with pytest.raises(RuntimeError):
+        m.setattr(type(tmp_store), "_OFFSET_UPSERT", "INSERT INTO no_such_table VALUES (?, ?, ?, ?)")
+        with pytest.raises(sqlite3.OperationalError):
             await _usage_collector(tmp_store, glob_).collect()
-    assert len(_rows(tmp_store)) == 2  # rows landed before the failed offset save
+    assert len(_rows(tmp_store)) == 0  # rolled back with the failed offset write
     assert tmp_store.get_offset(path) is None
 
-    result = await _usage_collector(tmp_store, glob_).collect()  # restart re-reads the file
-    assert result["_inserted"] == 0  # duplicates rejected, nothing lost
+    result = await _usage_collector(tmp_store, glob_).collect()
+    assert result["_inserted"] == 2
     assert len(_rows(tmp_store)) == 2
     assert tmp_store.get_offset(path) is not None
 
@@ -1025,12 +1023,45 @@ async def test_failed_insert_leaves_offset_unset_and_rerun_loses_nothing(tmp_pat
         raise RuntimeError("stop")
 
     with monkeypatch.context() as m:
-        m.setattr(tmp_store, "insert_usage_events", boom)
+        m.setattr(tmp_store, "apply_ingest", boom)
         with pytest.raises(RuntimeError):
             await _usage_collector(tmp_store, glob_).collect()
     assert tmp_store.get_offset(path) is None
     assert (await _usage_collector(tmp_store, glob_).collect())["_inserted"] == 2
     assert len(_rows(tmp_store)) == 2
+
+
+def _count_statements(store):
+    seen: list[str] = []
+    store._conn.set_trace_callback(lambda sql: seen.append(sql.split(None, 1)[0].upper() if sql.strip() else ""))
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_unchanged_files_cause_zero_writes_per_tick(tmp_path, tmp_store):
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_)
+    assert (await c.collect())["_inserted"] == 1
+    seen = _count_statements(tmp_store)
+    changes_before = tmp_store._conn.total_changes
+    assert (await c.collect())["_inserted"] == 0
+    writes = [k for k in seen if k in ("INSERT", "UPDATE", "DELETE", "COMMIT", "BEGIN")]
+    assert writes == []
+    assert tmp_store._conn.total_changes == changes_before
+
+
+@pytest.mark.asyncio
+async def test_one_transaction_per_tick_for_many_files(tmp_path, tmp_store):
+    proj = tmp_path / PROJ_DIR
+    proj.mkdir(parents=True)
+    for i in range(6):
+        (proj / f"sess-{i}.jsonl").write_text(
+            _assistant_line(f"m{i}", "2026-10-01T10:00:00.000Z") + "\n"
+        )
+    seen = _count_statements(tmp_store)
+    c = _usage_collector(tmp_store, str(tmp_path / "*" / "*.jsonl"))
+    assert (await c.collect())["_inserted"] == 6
+    assert seen.count("COMMIT") == 1
 
 
 # Asia/Kolkata is UTC+05:30: local midnight 2026-10-02 is 2026-10-01T18:30:00Z,

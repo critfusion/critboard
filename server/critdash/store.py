@@ -457,17 +457,66 @@ class Store:
             return None
         return row["inode"], row["offset"], row["mtime"]
 
-    def set_offset(self, path: str, inode: int, offset: int, mtime: float) -> None:
+    def all_offsets(self) -> dict[str, tuple[int, int, float]]:
+        """Every stored (inode, offset, mtime) keyed by path, in one query."""
         with self._lock:
-            self._conn.execute(
-                """INSERT INTO file_offsets(path, inode, offset, mtime) VALUES (?, ?, ?, ?)
+            rows = self._conn.execute("SELECT path, inode, offset, mtime FROM file_offsets").fetchall()
+        return {r["path"]: (r["inode"], r["offset"], r["mtime"]) for r in rows}
+
+    _OFFSET_UPSERT = """INSERT INTO file_offsets(path, inode, offset, mtime) VALUES (?, ?, ?, ?)
                    ON CONFLICT(path) DO UPDATE SET inode=excluded.inode,
-                       offset=excluded.offset, mtime=excluded.mtime""",
-                (path, inode, offset, mtime),
-            )
+                       offset=excluded.offset, mtime=excluded.mtime
+                   WHERE inode IS NOT excluded.inode OR offset IS NOT excluded.offset
+                       OR mtime IS NOT excluded.mtime"""
+
+    def set_offset(self, path: str, inode: int, offset: int, mtime: float) -> None:
+        # The WHERE makes an unchanged row a no-op, so no WAL frame is written.
+        with self._lock:
+            self._conn.execute(self._OFFSET_UPSERT, (path, inode, offset, mtime))
             self._conn.commit()
 
+    def set_offsets(self, offsets: Iterable[tuple[str, int, int, float]]) -> None:
+        """Move several file offsets in one transaction (unchanged rows are no-ops)."""
+        offsets = list(offsets)
+        if not offsets:
+            return
+        with self._lock:
+            self._conn.executemany(self._OFFSET_UPSERT, offsets)
+            self._conn.commit()
+
+    def apply_ingest(
+        self, rows: Iterable[dict], offsets: Iterable[tuple[str, int, int, float]]
+    ) -> int:
+        """Insert usage rows, then move the file offsets, in ONE transaction.
+        Rows land before the offsets in the same commit, so a crash re-reads a
+        file instead of skipping its rows. The lock is held for the whole
+        transaction: the connection is shared, and another caller's commit()
+        would otherwise end a BEGIN that spans several store calls."""
+        rows = [{"agent_id": None, **r, "host": r.get("host") or "localhost"} for r in rows]
+        offsets = list(offsets)
+        if not rows and not offsets:
+            return 0
+        with self._lock:
+            try:
+                inserted = 0
+                if rows:
+                    inserted = self._conn.executemany(self._USAGE_INSERT, rows).rowcount
+                self._conn.executemany(self._OFFSET_UPSERT, offsets)
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return inserted
+
     # -- usage events -------------------------------------------------------
+    _USAGE_INSERT = """INSERT OR IGNORE INTO usage_events
+                   (message_id, ts, session_id, project, project_path, model,
+                    input, output, cache_read, cache_write_5m, cache_write_1h,
+                    speed, is_sidechain, web_searches, cost_usd, host, agent_id)
+                   VALUES (:message_id, :ts, :session_id, :project, :project_path, :model,
+                           :input, :output, :cache_read, :cache_write_5m, :cache_write_1h,
+                           :speed, :is_sidechain, :web_searches, :cost_usd, :host, :agent_id)"""
+
     def insert_usage_events(self, rows: Iterable[dict]) -> int:
         # `host` defaults to 'localhost' when a caller doesn't set it, so
         # pre-existing single-host call sites (and their tests) are
@@ -477,16 +526,7 @@ class Store:
         if not rows:
             return 0
         with self._lock:
-            cur = self._conn.executemany(
-                """INSERT OR IGNORE INTO usage_events
-                   (message_id, ts, session_id, project, project_path, model,
-                    input, output, cache_read, cache_write_5m, cache_write_1h,
-                    speed, is_sidechain, web_searches, cost_usd, host, agent_id)
-                   VALUES (:message_id, :ts, :session_id, :project, :project_path, :model,
-                           :input, :output, :cache_read, :cache_write_5m, :cache_write_1h,
-                           :speed, :is_sidechain, :web_searches, :cost_usd, :host, :agent_id)""",
-                rows,
-            )
+            cur = self._conn.executemany(self._USAGE_INSERT, rows)
             self._conn.commit()
             return cur.rowcount
 

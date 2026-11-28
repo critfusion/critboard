@@ -163,6 +163,8 @@ class AnalyticsCollector(BaseCollector):
         new_call_rows: list[dict] = []
         api_error_rows: list[dict] = []
         pending_tool_use: dict[str, dict] = {}
+        stored = self.store.all_offsets()
+        new_offsets: list[tuple[str, int, int, float]] = []
 
         for path in files:
             try:
@@ -171,15 +173,17 @@ class AnalyticsCollector(BaseCollector):
                 continue
             inode, size = st.st_ino, st.st_size
             offset_key = _ANALYTICS_OFFSET_PREFIX + path
-            prev = self.store.get_offset(offset_key)
+            prev = stored.get(offset_key)
             offset = 0
             if prev is not None:
-                prev_inode, prev_offset, _prev_mtime = prev
+                prev_inode, prev_offset, prev_mtime = prev
                 if prev_inode == inode and prev_offset <= size:
+                    if prev_offset == size and prev_mtime == st.st_mtime:
+                        continue  # unchanged since the last tick
                     offset = prev_offset
 
             if offset >= size:
-                self.store.set_offset(offset_key, inode, size, st.st_mtime)
+                new_offsets.append((offset_key, inode, size, st.st_mtime))
                 continue
 
             with open(path, "rb") as f:
@@ -188,7 +192,7 @@ class AnalyticsCollector(BaseCollector):
 
             last_nl = chunk.rfind(b"\n")
             if last_nl == -1:
-                self.store.set_offset(offset_key, inode, offset, st.st_mtime)
+                new_offsets.append((offset_key, inode, offset, st.st_mtime))
                 continue
             usable = chunk[: last_nl + 1]
             new_offset = offset + len(usable)
@@ -198,7 +202,7 @@ class AnalyticsCollector(BaseCollector):
                 new_call_rows.extend(calls)
                 api_error_rows.extend(api_errs)
 
-            self.store.set_offset(offset_key, inode, new_offset, st.st_mtime)
+            new_offsets.append((offset_key, inode, new_offset, st.st_mtime))
 
         # cross-poll error matches: a tool_use inserted in an earlier poll,
         # its error only showing up now. Try to correct that already-stored
@@ -218,6 +222,8 @@ class AnalyticsCollector(BaseCollector):
                 self.store.insert_tool_call_events([r])
         if api_error_rows:
             self.store.insert_api_error_events(api_error_rows)
+        # rows land before the offsets move; one transaction for all files
+        self.store.set_offsets(new_offsets)
 
     # -- rollup -----------------------------------------------------------
 

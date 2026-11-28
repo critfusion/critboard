@@ -38,6 +38,7 @@ from ..tzutil import ctx_tz_name, local_day_start_utc_iso
 from . import BaseCollector
 
 _PROJECT_DIR_CACHE: dict[str, str] = {}
+_INGEST_BATCH_ROWS = 5000
 
 
 def decode_project_dir(dirname: str) -> str:
@@ -402,8 +403,12 @@ class UsageCollector(BaseCollector):
         if self.subagents_glob:
             files += glob.glob(os.path.expanduser(self.subagents_glob))
         pricing = self._current_pricing()
+        if not self.store:
+            return 0
 
+        stored = self.store.all_offsets()
         new_rows: list[dict] = []
+        new_offsets: list[tuple[str, int, int, float]] = []
         inserted = 0
         for path in files:
             try:
@@ -412,17 +417,18 @@ class UsageCollector(BaseCollector):
                 continue
             inode = st.st_ino
             size = st.st_size
-            prev = self.store.get_offset(path) if self.store else None
+            prev = stored.get(path)
             offset = 0
             if prev is not None:
-                prev_inode, prev_offset, _prev_mtime = prev
+                prev_inode, prev_offset, prev_mtime = prev
                 if prev_inode == inode and prev_offset <= size:
+                    if prev_offset == size and prev_mtime == st.st_mtime:
+                        continue  # unchanged since the last tick: no read, no write
                     offset = prev_offset
                 # else: file replaced/rotated/truncated -> full re-read from 0
 
             if offset >= size:
-                if self.store:
-                    self.store.set_offset(path, inode, size, st.st_mtime)
+                new_offsets.append((path, inode, size, st.st_mtime))
                 continue
 
             subagent = _is_subagent_path(path)
@@ -442,8 +448,7 @@ class UsageCollector(BaseCollector):
             # only advance the offset past the last complete line
             last_nl = chunk.rfind(b"\n")
             if last_nl == -1:
-                if self.store:
-                    self.store.set_offset(path, inode, offset, st.st_mtime)
+                new_offsets.append((path, inode, offset, st.st_mtime))
                 continue
             usable = chunk[: last_nl + 1]
             new_offset = offset + len(usable)
@@ -456,14 +461,17 @@ class UsageCollector(BaseCollector):
                         row["is_sidechain"] = 1
                         row["agent_id"] = row["agent_id"] or file_agent_id
                     new_rows.append(row)
+            new_offsets.append((path, inode, new_offset, st.st_mtime))
 
-            # rows land before the offset moves, so a stop mid-backfill
-            # re-reads this file instead of skipping its rows
-            if self.store:
-                inserted += self.store.insert_usage_events(new_rows)
-                self.store.set_offset(path, inode, new_offset, st.st_mtime)
-            new_rows = []
+            # One transaction per batch, not per file: rows land before their
+            # offsets in the same commit, so a stop mid-backfill re-reads the
+            # file instead of skipping its rows. The batch cap bounds memory
+            # during the first full backfill.
+            if len(new_rows) >= _INGEST_BATCH_ROWS:
+                inserted += self.store.apply_ingest(new_rows, new_offsets)
+                new_rows, new_offsets = [], []
 
+        inserted += self.store.apply_ingest(new_rows, new_offsets)
         return inserted
 
     def _windows(self) -> dict[str, str | None]:
