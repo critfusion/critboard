@@ -317,6 +317,45 @@ def test_recost_all_rewrites_cost_from_stored_token_columns(tmp_store):
     assert round(totals["cost_usd"], 2) == 30.0  # not the stale 999.0
 
 
+def _opus_row(mid, cost):
+    return dict(
+        message_id=mid, ts="2026-09-18T00:00:00Z", session_id="s1", project="p",
+        project_path="/p", model="claude-opus-5", input=1_000_000, output=1_000_000,
+        cache_read=0, cache_write_5m=0, cache_write_1h=0, speed=None,
+        is_sidechain=0, web_searches=0, cost_usd=cost,
+    )
+
+
+def test_recost_with_unchanged_pricing_writes_zero_rows(tmp_store):
+    def cost_fn(model, inp, out, cache_read, cw5m, cw1h, speed):
+        return inp / 1_000_000 * 5.0 + out / 1_000_000 * 25.0
+
+    tmp_store.insert_usage_events([_opus_row("a", 30.0), _opus_row("b", 999.0)])
+    assert tmp_store.recost_all(cost_fn) == 1  # only the stale row
+    before = tmp_store._conn.total_changes
+    assert tmp_store.recost_all(cost_fn) == 0
+    assert tmp_store._conn.total_changes == before
+    assert not tmp_store._conn.in_transaction  # nothing left open to pin a snapshot
+
+
+def test_recost_reads_every_chunk(tmp_store, monkeypatch):
+    import critdash.store as store_mod
+
+    monkeypatch.setattr(store_mod, "_RECOST_CHUNK", 2)
+    tmp_store.insert_usage_events([_opus_row(f"m{i}", 1.0) for i in range(5)])
+    assert tmp_store.recost_all(lambda *a: 30.0) == 5
+
+
+def test_checkpoint_truncates_the_wal_and_limit_is_set(tmp_store):
+    assert tmp_store._conn.execute("PRAGMA journal_size_limit").fetchone()[0] == 64 * 1024 * 1024
+    tmp_store.insert_usage_events([_opus_row(f"m{i}", 1.0) for i in range(50)])
+    wal = tmp_store.db_path.with_name(tmp_store.db_path.name + "-wal")
+    assert wal.stat().st_size > 0
+    busy, _frames, _done = tmp_store.checkpoint()
+    assert busy == 0
+    assert wal.stat().st_size == 0
+
+
 # -- store.zero_fill_hourly / zero_fill_daily (pure function unit tests) ----
 
 

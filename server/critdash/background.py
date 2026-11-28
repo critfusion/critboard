@@ -87,6 +87,11 @@ def background_loops(
             await asyncio.sleep(24 * 3600)
             store.vacuum_old_events(days=30)
 
+    async def checkpoint_loop():
+        while True:
+            await asyncio.sleep(3600)
+            await asyncio.to_thread(store.checkpoint)
+
     async def version_loop():
         while True:
             await asyncio.sleep(5)
@@ -126,6 +131,7 @@ def background_loops(
         resync_loop,
         ping_loop,
         vacuum_loop,
+        checkpoint_loop,
         version_loop,
         collector_redetect_loop,
         update_check_loop,

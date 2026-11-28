@@ -390,6 +390,10 @@ CREATE TABLE IF NOT EXISTS update_check_state (
 """
 
 
+WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+_RECOST_CHUNK = 20000
+
+
 class Store:
     """Thread-safety note: sqlite3 connections are per-thread; this app runs
     a single asyncio event loop and collectors call the store synchronously
@@ -404,6 +408,11 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        # Cap the WAL file on disk (it is truncated back to this size after a
+        # checkpoint) and checkpoint every ~4 MB of frames instead of never
+        # catching up behind a long reader.
+        self._conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES}")
+        self._conn.execute("PRAGMA wal_autocheckpoint=1000")
         with self._lock:
             self._conn.executescript(SCHEMA)
             self._conn.commit()
@@ -602,33 +611,52 @@ class Store:
             ).fetchall()
 
     def recost_all(self, cost_fn) -> int:
-        """Recompute and persist cost_usd for every stored row from its token
-        columns, using `cost_fn(model, input, output, cache_read,
-        cache_write_5m, cache_write_1h, speed) -> float`. Used once at
-        startup so historical rows reflect the current pricing.json rates
-        rather than whatever was in effect at ingest time. Rows ingested
-        before the `speed` column existed have speed=NULL (treated as
-        standard rate) -- their original fast-mode status, if any, was never
-        persisted and cannot be recovered without re-reading rotated jsonl
-        files, which is out of scope here."""
+        """Recompute cost_usd for every stored row from its token columns,
+        using `cost_fn(model, input, output, cache_read, cache_write_5m,
+        cache_write_1h, speed) -> float`, and write ONLY the rows whose cost
+        changed. Used once at startup so historical rows reflect the current
+        pricing.json rates rather than whatever was in effect at ingest time;
+        with unchanged pricing it writes nothing. Returns the number of rows
+        rewritten. Rows ingested before the `speed` column existed have
+        speed=NULL (treated as standard rate) -- their original fast-mode
+        status, if any, was never persisted and cannot be recovered without
+        re-reading rotated jsonl files, which is out of scope here.
+
+        Rows are read in id-ordered chunks, each fully fetched, so no cursor
+        stays open to pin a read snapshot and the table never sits in memory
+        whole."""
+        changed: list[tuple[float, int]] = []
+        last_id = 0
         with self._lock:
-            rows = self._conn.execute(
-                """SELECT id, model, input, output, cache_read, cache_write_5m,
-                          cache_write_1h, speed FROM usage_events"""
-            ).fetchall()
-            updates = [
-                (
-                    cost_fn(
+            while True:
+                rows = self._conn.execute(
+                    """SELECT id, model, input, output, cache_read, cache_write_5m,
+                              cache_write_1h, speed, cost_usd FROM usage_events
+                       WHERE id > ? ORDER BY id LIMIT ?""",
+                    (last_id, _RECOST_CHUNK),
+                ).fetchall()
+                if not rows:
+                    break
+                last_id = rows[-1]["id"]
+                for r in rows:
+                    cost = cost_fn(
                         r["model"], r["input"], r["output"], r["cache_read"],
                         r["cache_write_5m"], r["cache_write_1h"], r["speed"],
-                    ),
-                    r["id"],
-                )
-                for r in rows
-            ]
-            self._conn.executemany("UPDATE usage_events SET cost_usd = ? WHERE id = ?", updates)
-            self._conn.commit()
-            return len(updates)
+                    )
+                    if cost != r["cost_usd"]:
+                        changed.append((cost, r["id"]))
+            if changed:
+                self._conn.executemany("UPDATE usage_events SET cost_usd = ? WHERE id = ?", changed)
+                self._conn.commit()
+            return len(changed)
+
+    def checkpoint(self) -> tuple[int, int, int]:
+        """Fold the WAL into the database file and truncate it to zero bytes.
+        Returns SQLite's (busy, wal_frames, checkpointed_frames); busy=1 means
+        a reader blocked it and the WAL was left as is."""
+        with self._lock:
+            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()[0]
+        return row[0], row[1], row[2]
 
     def query_usage(self, since_iso: str | None = None, until_iso: str | None = None) -> list[sqlite3.Row]:
         clauses = []

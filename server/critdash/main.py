@@ -82,6 +82,7 @@ def build_app() -> FastAPI:
 
     _recosted_rows = store.recost_all(_recost)
     logger.info("recosted %d historical usage_events rows against config/pricing.json", _recosted_rows)
+    store.checkpoint()  # shrink the WAL left by the previous run before collectors start
 
     version_tracker = VersionTracker(config.dashboard_root)
     snap.set_version(version_tracker.to_dict(), publish=False)
