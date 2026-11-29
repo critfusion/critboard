@@ -1300,7 +1300,8 @@ async def test_a_read_failure_after_parsed_rows_drops_only_that_files_unflushed_
     glob_ = _make_tree(tmp_path, main_lines=lines)
     proj = tmp_path / PROJ_DIR
     bad = proj / "zzz.jsonl"
-    bad.write_text("\n".join(_assistant_line(f"z{i}", f"2026-10-01T11:0{i}:00.000Z") for i in range(3)) + "\n")
+    zlines = [_assistant_line(f"z{i}", f"2026-10-01T11:0{i}:00.000Z") for i in range(3)]
+    bad.write_text("\n".join(zlines) + "\n")
 
     real_open = open
 
