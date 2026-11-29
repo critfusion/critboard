@@ -1447,3 +1447,51 @@ async def test_session_map_is_bounded_to_the_recent_window(tmp_path, tmp_store):
     c = _usage_collector(tmp_store, glob_, ctx=ctx, now=now)
     await c.collect()
     assert set(ctx.usage_by_session) == {PARENT}  # a session idle for over 48 h is not scanned
+
+
+@pytest.mark.asyncio
+async def test_rows_before_resets_after_a_mid_file_flush(tmp_path, tmp_store, monkeypatch):
+    """A failure after a mid-file flush must drop ALL of that file's unflushed
+    rows, not just the ones past an index measured before the flush."""
+    import glob as glob_mod
+
+    import critdash.collectors.usage as usage_mod
+
+    monkeypatch.setattr(usage_mod, "_READ_BLOCK_BYTES", 64)
+    monkeypatch.setattr(usage_mod, "_INGEST_BATCH_ROWS", 2)
+    real_glob = glob_mod.glob
+    monkeypatch.setattr(usage_mod.glob, "glob", lambda pat: sorted(real_glob(pat)))  # file A, then B
+
+    proj = tmp_path / PROJ_DIR
+    glob_ = _make_tree(tmp_path)
+    (proj / "a.jsonl").write_text(_assistant_line("a0", "2026-10-01T10:00:00.000Z") + "\n")
+    b_lines = [_assistant_line(f"b{i}", f"2026-10-01T11:0{i}:00.000Z") + "\n" for i in range(2)]
+    bad = proj / "b.jsonl"
+    bad.write_text("".join(b_lines) + "partial-line-without-newline")
+    through_b1 = len("".join(b_lines).encode())
+
+    real_open = open
+
+    def flaky_open(path, mode="r", *a, **k):
+        fh = real_open(path, mode, *a, **k)
+        if str(path) == str(bad):
+            real_read = fh.read
+            got = [0]
+
+            def read(n=-1):
+                if got[0] >= through_b1:  # b1 is parsed; the next read fails
+                    raise OSError("io error")
+                data = real_read(n)
+                got[0] += len(data)
+                return data
+
+            fh.read = read
+        return fh
+
+    monkeypatch.setattr("builtins.open", flaky_open)
+    await _usage_collector(tmp_store, glob_).collect()
+    stored_b = sorted(r["message_id"] for r in _rows(tmp_store) if r["message_id"].startswith("b"))
+    offset_b = tmp_store.get_offset(str(bad))
+    # b0 was flushed with an offset that covers it; b1 was not, so it must be gone
+    assert stored_b == ["b0"]
+    assert offset_b is not None and offset_b[1] == len(b_lines[0].encode())
