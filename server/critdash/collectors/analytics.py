@@ -44,6 +44,7 @@ from . import BaseCollector
 from .usage import parse_jsonl_bytes, project_name_from_dir
 
 _ANALYTICS_OFFSET_PREFIX = "analytics::"
+_READ_BLOCK_BYTES = 4 * 1024 * 1024
 
 
 def parse_doc_for_analytics(
@@ -186,23 +187,26 @@ class AnalyticsCollector(BaseCollector):
                 new_offsets.append((offset_key, inode, size, st.st_mtime))
                 continue
 
+            # Bounded reads (see UsageCollector._ingest): a first backfill of a
+            # transcript of hundreds of MB must not be parsed in one piece.
+            consumed = offset
+            carry = b""
             with open(path, "rb") as f:
                 f.seek(offset)
-                chunk = f.read()
+                while block := f.read(_READ_BLOCK_BYTES):
+                    data = carry + block
+                    last_nl = data.rfind(b"\n")
+                    if last_nl == -1:
+                        carry = data
+                        continue
+                    usable, carry = data[: last_nl + 1], data[last_nl + 1:]
+                    consumed += len(usable)
+                    for doc in parse_jsonl_bytes(usable):
+                        calls, api_errs = parse_doc_for_analytics(doc, self.host, pending_tool_use)
+                        new_call_rows.extend(calls)
+                        api_error_rows.extend(api_errs)
 
-            last_nl = chunk.rfind(b"\n")
-            if last_nl == -1:
-                new_offsets.append((offset_key, inode, offset, st.st_mtime))
-                continue
-            usable = chunk[: last_nl + 1]
-            new_offset = offset + len(usable)
-
-            for doc in parse_jsonl_bytes(usable):
-                calls, api_errs = parse_doc_for_analytics(doc, self.host, pending_tool_use)
-                new_call_rows.extend(calls)
-                api_error_rows.extend(api_errs)
-
-            new_offsets.append((offset_key, inode, new_offset, st.st_mtime))
+            new_offsets.append((offset_key, inode, consumed, st.st_mtime))
 
         # cross-poll error matches: a tool_use inserted in an earlier poll,
         # its error only showing up now. Try to correct that already-stored

@@ -433,3 +433,36 @@ async def test_ingest_unchanged_files_write_nothing_and_new_data_commits_once(tm
     await c._ingest()
     assert [k for k in seen if k != "SELECT"] == []  # only the one offsets read
     assert tmp_store._conn.total_changes == changes
+
+
+@pytest.mark.asyncio
+async def test_ingest_reads_in_small_blocks_and_stops_before_a_partial_line(tmp_path, tmp_store, monkeypatch):
+    import json
+
+    import critdash.collectors.analytics as an
+
+    monkeypatch.setattr(an, "_READ_BLOCK_BYTES", 32)  # every line spans several blocks
+    proj = tmp_path / "p"
+    proj.mkdir()
+    f = proj / "s.jsonl"
+    lines = [json.dumps(_assistant_tool_use(f"u{i}", "2026-10-01T10:00:00Z", f"t{i}", "Bash")) for i in range(4)]
+    f.write_text("\n".join(lines) + "\n" + lines[0][:20])  # trailing partial line
+    c = AnalyticsCollector(store=tmp_store, host="localhost", projects_glob=str(tmp_path / "*" / "*.jsonl"))
+    sizes = []
+    real_open = open
+
+    def spy_open(path, mode="r", *a, **k):
+        fh = real_open(path, mode, *a, **k)
+        if "b" in mode:
+            real_read = fh.read
+            fh.read = lambda n=-1: (sizes.append(n), real_read(n))[1]
+        return fh
+
+    monkeypatch.setattr("builtins.open", spy_open)
+    await c._ingest()
+    monkeypatch.undo()
+    assert sizes and all(n == 32 for n in sizes)  # never an unbounded read()
+    n = tmp_store._conn.execute("SELECT COUNT(*) FROM tool_call_events").fetchone()[0]
+    assert n == 4
+    complete = len(("\n".join(lines) + "\n").encode())
+    assert tmp_store.get_offset(an._ANALYTICS_OFFSET_PREFIX + str(f))[1] == complete
