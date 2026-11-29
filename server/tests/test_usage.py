@@ -1356,3 +1356,42 @@ def test_store_waits_for_a_competing_writer_instead_of_failing(tmp_path):
     t.join()
     assert time.monotonic() - started >= 0.2
     assert first.get_offset("/p") == (1, 2, 3.0)
+
+
+@pytest.mark.asyncio
+async def test_rollups_rebuild_at_most_once_per_interval_even_when_rows_keep_landing(tmp_path, tmp_store):
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1
+
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
+
+    def scans():
+        return [q for q in seen if "usage_events" in q and "SUM" in q]
+
+    for i in range(2, 5):  # a new row every 10 s tick, inside the interval
+        with path.open("a") as f:
+            f.write(_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") + "\n")
+        c._now = lambda i=i: now + timedelta(seconds=10 * (i - 1))
+        out = (await c.collect())
+        assert out["_inserted"] == 1  # ingest still runs every tick
+        assert out["usage"]["totals"]["all"]["messages"] == 1  # last rollup is published
+    assert scans() == []
+
+    c._now = lambda: now + timedelta(seconds=61)  # interval over: rebuild with every row
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 4
+    assert scans()
+
+    # a local-day rollover rebuilds at once, even inside the interval
+    c._now = lambda: datetime(2026, 10, 1, 23, 59, 30, tzinfo=UTC)
+    await c.collect()  # rebuild (interval since the last one is long over)
+    with path.open("a") as f:
+        f.write(_assistant_line("m9", "2026-10-02T00:00:05.000Z") + "\n")
+    c._now = lambda: datetime(2026, 10, 2, 0, 0, 10, tzinfo=UTC)  # 40 s later, new day
+    seen.clear()
+    await c.collect()
+    assert scans()

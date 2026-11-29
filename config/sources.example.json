@@ -76,6 +76,7 @@
   "collector_redetect_interval_s": 60,
   "session_active_window_s": 900,
   "remote_interval_s": 120,
+  "usage_rollup_interval_s": 60,
   "ssh_timeout_s": 45,
   "opencode_auth_path": "~/.local/share/opencode/auth.json",
   "grok_auth_path": "~/.grok/auth.json",

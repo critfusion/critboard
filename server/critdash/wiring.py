@@ -247,6 +247,7 @@ def _register_local_collectors(
         store=store,
         pricing=config.pricing,
         host=local_host,
+        rollup_interval_s=float(config.sources.get("usage_rollup_interval_s", 60)),
     )
     usage_collector.interval_s = config.interval("usage")
     scheduler.register(usage_collector)

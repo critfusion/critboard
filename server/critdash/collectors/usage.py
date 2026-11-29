@@ -360,7 +360,7 @@ class UsageCollector(BaseCollector):
 
     def __init__(self, ctx=None, projects_glob: str = "~/.claude/projects/*/*.jsonl", store=None,
                  pricing: dict | None = None, host: str = "localhost",
-                 subagents_glob: str | None = "auto"):
+                 subagents_glob: str | None = "auto", rollup_interval_s: float = 0.0):
         super().__init__(ctx)
         self.projects_glob = projects_glob
         if subagents_glob == "auto":
@@ -373,6 +373,8 @@ class UsageCollector(BaseCollector):
         # scans the whole usage table, so an idle tick reuses the last one:
         # it is rebuilt when any row changed, the local day rolled over, or
         # the minute changed (the 1h/5m/24h windows are relative to now).
+        self.rollup_interval_s = rollup_interval_s
+        self._rollup_at = datetime.min.replace(tzinfo=UTC)
         self._bad_paths: set[str] = set()  # paths already logged as unreadable
         self._rollup_key: tuple | None = None
         self._rollup_cache: dict | None = None
@@ -407,16 +409,20 @@ class UsageCollector(BaseCollector):
         if self.store is None:
             return self._compute_rollups()
         now = self._now()
-        key = (
-            self.store.change_count(),
-            local_day_start_utc_iso(now, self._tz_name()),
-            now.strftime("%Y%m%d%H%M"),
-        )
-        if key == self._rollup_key and self._rollup_cache is not None:
+        day = local_day_start_utc_iso(now, self._tz_name())
+        key = (self.store.change_count(), day, now.strftime("%Y%m%d%H%M"))
+        if self._rollup_cache is not None and key != self._rollup_key:
+            # Something changed. On a live fleet new rows land every tick, so
+            # rebuild at most once per rollup_interval_s and publish the last
+            # result between rebuilds -- except when the local day rolled over.
+            fresh = (now - self._rollup_at).total_seconds() < self.rollup_interval_s
+            if fresh and day == self._rollup_key[1]:
+                return self._rollup_cache
+        elif self._rollup_cache is not None:
             return self._rollup_cache
         usage_data = self._compute_rollups()
         self._update_ctx_session_map()
-        self._rollup_key, self._rollup_cache = key, usage_data
+        self._rollup_key, self._rollup_cache, self._rollup_at = key, usage_data, now
         return usage_data
 
     def _ingest(self) -> int:

@@ -133,6 +133,7 @@ DEFAULT_SOURCES = {
     "collector_redetect_interval_s": 60,
     "session_active_window_s": 900,
     "remote_interval_s": 120,
+    "usage_rollup_interval_s": 60,
     "ssh_timeout_s": 45,
     # AI-provider quota check (critdash/quota.py) -- credential file paths,
     # never the credentials themselves. See that module's docstring for how
