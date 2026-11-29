@@ -90,7 +90,10 @@ def background_loops(
     async def checkpoint_loop():
         while True:
             await asyncio.sleep(3600)
-            await asyncio.to_thread(store.checkpoint)
+            try:
+                await asyncio.to_thread(store.checkpoint)
+            except Exception:  # one bad tick must not kill the loop
+                logger.exception("periodic WAL checkpoint failed")
 
     async def version_loop():
         while True:

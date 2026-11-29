@@ -132,3 +132,35 @@ async def test_cancel_still_propagates_when_the_child_already_exited(tmp_path, m
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_loop_survives_a_failed_checkpoint(monkeypatch):
+    import sqlite3
+
+    from critdash import background
+
+    calls = []
+
+    class FakeStore:
+        def checkpoint(self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError("database is locked")
+
+    wiring = SimpleNamespace(scheduler=None, inactive_health={}, redetect_specs=[])
+    config = SimpleNamespace(sources={})
+    loops = background.background_loops(config, FakeStore(), None, None, wiring, None)
+    loop = next(f for f in loops if f.__name__ == "checkpoint_loop")
+
+    sleeps = []
+
+    async def fake_sleep(_s):
+        sleeps.append(1)
+        if len(sleeps) > 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(background.asyncio, "sleep", fake_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await loop()
+    assert len(calls) == 3  # the first failure did not end the loop
