@@ -9,7 +9,9 @@ export function createSync() {
   let held = [];
   return {
     // A full body arrived (stream connect or /api/snapshot). Returns the
-    // patches held during the fetch; feed each one back through patch().
+    // patches held during the fetch; feed each one back through patch(). A
+    // connect frame is a new connection (a restarted server counts seq from
+    // zero again): the caller drops the returned patches instead.
     snapshot(body) {
       seq = typeof body.seq === "number" ? body.seq : null;
       aux = body.aux ?? null;
