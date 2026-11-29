@@ -1236,3 +1236,12 @@ async def test_a_failure_after_a_mid_file_flush_resumes_without_loss_or_duplicat
     assert tmp_store.get_offset(path)[1] > 0
     await _usage_collector(tmp_store, glob_).collect()
     assert len(_rows(tmp_store)) == 6
+
+
+def test_set_offset_with_unchanged_values_writes_nothing(tmp_store):
+    tmp_store.set_offset("/p", 7, 100, 1.5)
+    before = tmp_store._conn.total_changes
+    tmp_store.set_offset("/p", 7, 100, 1.5)
+    assert tmp_store._conn.total_changes == before
+    tmp_store.set_offset("/p", 7, 120, 1.5)  # a real change still lands
+    assert tmp_store.get_offset("/p") == (7, 120, 1.5)
