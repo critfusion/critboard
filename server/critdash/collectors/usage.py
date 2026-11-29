@@ -379,6 +379,7 @@ class UsageCollector(BaseCollector):
         # the minute changed (the 1h/5m/24h windows are relative to now).
         self.rollup_interval_s = rollup_interval_s
         self._rollup_at = float("-inf")
+        self._last_activity_all: dict[str, tuple[str, str]] = {}  # sid -> (ts, model), all time
         self._bad_paths: set[str] = set()  # paths already logged as unreadable
         self._rollup_key: tuple | None = None
         self._rollup_cache: dict | None = None
@@ -415,26 +416,32 @@ class UsageCollector(BaseCollector):
     def _rollup_and_update_ctx(self) -> dict:
         if self.store is None:
             return self._compute_rollups()
-        # The session map feeds the agent cards: rebuild it every tick (its
-        # queries are bounded to today and the recent window).
-        self._update_ctx_session_map()
         now = self._now()
         day = local_day_start_utc_iso(now, self._tz_name())
         key = (self.store.change_count(), day, now.strftime("%Y%m%d%H%M"))
+        rebuild = True
         if self._rollup_cache is not None:
             if key == self._rollup_key:
-                return self._rollup_cache
-            # Something changed. On a live fleet new rows land every tick, so
-            # rebuild the full-table rollups at most once per
-            # rollup_interval_s (monotonic: a clock step must not freeze
-            # them) and publish the last result between rebuilds, except when
-            # the local day rolled over.
-            fresh = self._monotonic() - self._rollup_at < self.rollup_interval_s
-            if fresh and day == self._rollup_key[1]:
-                return self._rollup_cache
-        usage_data = self._compute_rollups()
-        self._rollup_key, self._rollup_cache, self._rollup_at = key, usage_data, self._monotonic()
-        return usage_data
+                rebuild = False
+            else:
+                # Something changed. On a live fleet new rows land every tick,
+                # so rebuild the full-table rollups at most once per
+                # rollup_interval_s (monotonic: a clock step must not freeze
+                # them) and publish the last result between rebuilds, except
+                # when the local day rolled over.
+                fresh = self._monotonic() - self._rollup_at < self.rollup_interval_s
+                rebuild = not (fresh and day == self._rollup_key[1])
+        if rebuild:
+            # unbounded scan, so only here: last activity of every session ever seen
+            self._last_activity_all = {
+                r["session_id"]: (r["ts"], r["model"])
+                for r in self.store.usage_last_activity_by_session()
+            }
+            self._rollup_cache = self._compute_rollups()
+            self._rollup_key, self._rollup_at = key, self._monotonic()
+        # The session map feeds the agent cards: rebuild it every tick.
+        self._update_ctx_session_map()
+        return self._rollup_cache
 
     def _ingest(self) -> int:
         files = glob.glob(os.path.expanduser(self.projects_glob))
@@ -770,5 +777,18 @@ class UsageCollector(BaseCollector):
                 "msg_count_today": total_today["messages"] if total_today else 0,
                 "subagents_active": sidechain_by_session.get(sid, 0),
             }
+        # Sessions idle past the recent window keep their last activity and
+        # model (a herdr card for a long-idle session still shows them) with
+        # zero today-fields. The bounded result above always wins.
+        for sid, (ts, model) in self._last_activity_all.items():
+            if sid not in session_map:
+                session_map[sid] = {
+                    "last_activity": ts,
+                    "last_model": model,
+                    "tokens_today": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "total": 0},
+                    "cost_today_usd": 0.0,
+                    "msg_count_today": 0,
+                    "subagents_active": 0,
+                }
         session_map.update(_provider_session_map(self.store, self._current_pricing(), today_start, self.host))
         self.ctx.usage_by_session = session_map

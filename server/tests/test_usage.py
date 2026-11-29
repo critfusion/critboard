@@ -1437,16 +1437,31 @@ async def test_session_map_rebuilds_every_tick_while_rollups_are_throttled(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_session_map_is_bounded_to_the_recent_window(tmp_path, tmp_store):
+async def test_a_session_idle_for_days_keeps_last_activity_and_model(tmp_path, tmp_store):
     now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
     glob_ = _make_tree(tmp_path, main_lines=[
-        _assistant_line("old", "2026-10-01T10:00:00.000Z", session="old-session"),
+        _assistant_line("old", "2026-10-07T10:00:00.000Z", session="old-session"),  # 3 days idle
         _assistant_line("new", "2026-10-10T11:00:00.000Z"),
     ])
     ctx = _ctx(tmp_path)
     c = _usage_collector(tmp_store, glob_, ctx=ctx, now=now)
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
     await c.collect()
-    assert set(ctx.usage_by_session) == {PARENT}  # a session idle for over 48 h is not scanned
+    old = ctx.usage_by_session["old-session"]
+    assert old["last_activity"] == "2026-10-07T10:00:00.000Z"
+    assert old["last_model"] == "claude-opus-5"
+    assert old["tokens_today"]["total"] == 0 and old["msg_count_today"] == 0
+    assert old["cost_today_usd"] == 0.0 and old["subagents_active"] == 0
+    assert ctx.usage_by_session[PARENT]["msg_count_today"] == 1  # the bounded result still wins
+
+    # the unbounded last-activity scan runs only in the throttled rebuild
+    seen.clear()
+    await c.collect()
+    await c.collect()
+    unbounded = [q for q in seen if "ROW_NUMBER" in q and "ts >=" not in q]
+    assert unbounded == []
+
 
 
 @pytest.mark.asyncio
@@ -1514,3 +1529,26 @@ def test_session_queries_use_the_ts_index_not_a_full_scan(tmp_store):
     for q in queries:
         plan = " ".join(r[3] for r in tmp_store._conn.execute("EXPLAIN QUERY PLAN " + q))
         assert "idx_usage_events_ts" in plan, plan
+
+
+@pytest.mark.asyncio
+async def test_a_wall_clock_step_back_cannot_freeze_the_rollups(tmp_path, tmp_store, monkeypatch):
+    import critdash.collectors.usage as usage_mod
+
+    mono = {"t": 5000.0}
+    # the module's own clock, so the real _monotonic() is what is under test
+    monkeypatch.setattr(usage_mod, "time", SimpleNamespace(monotonic=lambda: mono["t"]))
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0
+    await c.collect()
+
+    c._now = lambda: now - timedelta(hours=1)  # the wall clock steps back; monotonic keeps going
+    with path.open("a") as f:
+        f.write(_assistant_line("m2", "2026-10-01T10:05:00.000Z") + "\n")
+    mono["t"] += 30
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1  # inside the interval
+    mono["t"] += 31
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 2  # interval over: rebuilt
