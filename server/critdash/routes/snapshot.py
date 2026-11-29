@@ -41,16 +41,12 @@ def register(app: FastAPI, d: Deps) -> None:
     def _snapshot_with_settings() -> dict:
         body = dict(snap.full_snapshot())
         body["settings"] = _settings_block()
-        return body
+        return snap.with_sync(body)
 
     # state.py doesn't know about config-derived settings, so hand it the
-    # callable: every "snapshot" SSE event the store publishes -- the
-    # initial /api/stream frame (still built via _snapshot_with_settings
-    # above) AND every periodic resync_loop frame (snap.publish_resync(),
-    # every 60s) -- then carries "settings" too. See BUG 1 in the fix
-    # history: resync frames used to replace the whole snapshot WITHOUT
-    # settings, so the frontend's reply box (and timezone) silently vanished
-    # about a minute after the page loaded.
+    # callable. The resync event hashes the settings block (see
+    # SnapshotStore.aux_rev), so a changed timezone makes clients fetch a new
+    # snapshot, which carries the block from _snapshot_with_settings.
     snap.set_settings_provider(_settings_block)
 
     @app.get("/api/snapshot")
@@ -63,13 +59,8 @@ def register(app: FastAPI, d: Deps) -> None:
 
         async def event_gen():
             try:
-                # Every "snapshot" event -- this initial frame AND every
-                # periodic resync frame (resync_loop, every 60s, via
-                # snap.publish_resync()) -- replaces state.data wholesale on
-                # the frontend, so both must carry "settings". This frame is
-                # built directly via _snapshot_with_settings(); resync frames
-                # get "settings" from the provider registered above with
-                # snap.set_settings_provider(_settings_block).
+                # The only full body on the stream. It carries "settings" and
+                # the seq/aux sync fields (_snapshot_with_settings).
                 yield _sse_format("snapshot", _snapshot_with_settings())
                 while not snap.closed:
                     if await request.is_disconnected():

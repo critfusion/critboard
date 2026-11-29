@@ -38,6 +38,7 @@
   "excluded_repos": [],
   "worktree_worker_pool": 32,
   "worktree_git_timeout_s": 5,
+  "worktrees_full_refresh_s": 600,
   "repo_scan_depth": 4,
   "worktree_skip_dirs": [
     "node_modules",

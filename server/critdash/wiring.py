@@ -237,6 +237,7 @@ def _register_local_collectors(
         max_depth=config.sources.get("repo_scan_depth", 4),
         prune_dirs=set(config.sources.get("worktree_skip_dirs", [])) or None,
         host=local_host,
+        full_refresh_s=config.sources.get("worktrees_full_refresh_s", 600),
     )
     worktrees_collector.interval_s = config.interval("worktrees")
     scheduler.register(worktrees_collector)

@@ -20,7 +20,9 @@ upstream, ahead/behind counts, AND the file-status lines in one call, so
 from __future__ import annotations
 
 import asyncio
+import math
 import os
+import time
 from datetime import UTC, datetime
 
 from . import BaseCollector, now_iso
@@ -74,6 +76,101 @@ def find_git_dirs(
             continue
         dirnames[:] = [d for d in dirnames if d not in prune and not d.startswith(".")]
     return found
+
+
+def _stat_sig(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    # git rewrites these files through a lock file and a rename, so the inode
+    # changes even when two writes land in the same clock tick
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _read(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _git_dirs(dir_: str) -> tuple[str, str] | None:
+    """(gitdir, commondir) of a worktree. A linked worktree has a `.git`
+    FILE ("gitdir: <path>") and a `commondir` file in its gitdir that points
+    at the shared dir holding refs/, packed-refs and config."""
+    dotgit = os.path.join(dir_, ".git")
+    if os.path.isdir(dotgit):
+        return dotgit, dotgit
+    line = _read(dotgit).strip()
+    if not line.startswith("gitdir:"):
+        return None
+    gitdir = os.path.normpath(os.path.join(dir_, line[len("gitdir:"):].strip()))
+    common = _read(os.path.join(gitdir, "commondir")).strip()
+    return gitdir, os.path.normpath(os.path.join(gitdir, common)) if common else gitdir
+
+
+def _upstream_ref_path(common: str, branch: str) -> str | None:
+    """Path of the remote-tracking ref `branch` follows, from the
+    `[branch "<name>"]` remote/merge lines in the shared config."""
+    section = f'[branch "{branch}"]'
+    in_section = False
+    remote = merge = None
+    for raw in _read(os.path.join(common, "config")).splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            in_section = line == section
+        elif in_section and "=" in line:
+            key, _eq, val = line.partition("=")
+            if key.strip() == "remote":
+                remote = val.strip()
+            elif key.strip() == "merge":
+                merge = val.strip()
+    if not remote or not merge or not merge.startswith("refs/heads/"):
+        return None
+    return os.path.join(common, "refs", "remotes", remote, merge[len("refs/heads/"):])
+
+
+def stat_key(dir_: str) -> tuple | None:
+    """What `git status` output depends on that a stat can see: HEAD, the
+    index, the ref HEAD points at, packed-refs, the upstream ref (so
+    ahead/behind moves on a fetch or push) and the shared config (so a
+    changed upstream setting, e.g. `git branch -u`, shows). None when the
+    dirs cannot be resolved: the caller then always re-runs status.
+
+    Known misses, all bounded by worktrees_full_refresh_s:
+    - edits to tracked files and new untracked files do not touch the index;
+    - an upstream that is a local branch (`remote = .`) is not followed;
+    - a submodule pointer that moved in the submodule's own repo;
+    - reftable repositories (no ref files to stat).
+    """
+    dirs = _git_dirs(dir_)
+    if dirs is None:
+        return None
+    gitdir, common = dirs
+    head_path = os.path.join(gitdir, "HEAD")
+    head = _read(head_path).strip()
+    branch_ref = head[len("ref:"):].strip() if head.startswith("ref:") else None
+    ref_path = os.path.join(common, branch_ref) if branch_ref else None
+    upstream = (
+        _upstream_ref_path(common, branch_ref[len("refs/heads/"):])
+        if branch_ref and branch_ref.startswith("refs/heads/") else None
+    )
+    index, packed = os.path.join(gitdir, "index"), os.path.join(common, "packed-refs")
+    config = os.path.join(common, "config")
+    paths = [head_path, index, packed, ref_path, upstream, config]
+    return (head, *(_stat_sig(p) if p else None for p in paths))
+
+
+def _stale_days(last_commit_at: str | None) -> int | None:
+    if not last_commit_at:
+        return None
+    try:
+        at = datetime.strptime(last_commit_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        return (datetime.now(UTC) - at).days
+    except ValueError:
+        return None
 
 
 async def _git(dir_: str, args: list[str], timeout: float) -> str | None:
@@ -237,6 +334,7 @@ class WorktreesCollector(BaseCollector):
         max_depth: int = _DEFAULT_MAX_DEPTH,
         prune_dirs: frozenset[str] | set[str] | None = None,
         host: str = "localhost",
+        full_refresh_s: float = 600.0,
     ):
         super().__init__(ctx)
         self.repo_roots = repo_roots or []
@@ -248,6 +346,11 @@ class WorktreesCollector(BaseCollector):
         self.host = host
         self._prev_heads: dict[str, str] = {}
         self._commit_cache: dict[str, tuple[str, list[str]]] = {}
+        # Every worktree is re-checked at least this often even when its stat
+        # key is unchanged (dirty state can change without touching the index).
+        self.full_refresh_s = full_refresh_s
+        # path -> (stat key, collect_one result, monotonic time of that git run)
+        self._swept: dict[str, tuple[tuple | None, dict, float]] = {}
 
     async def collect(self) -> dict:
         # repo_roots can legitimately overlap (e.g. sources.json lists both
@@ -262,12 +365,28 @@ class WorktreesCollector(BaseCollector):
         dirs = list(seen.items())
         for gone in self._commit_cache.keys() - seen.keys():
             del self._commit_cache[gone]  # a removed worktree must not pin its entry
+        for gone in self._swept.keys() - seen.keys():
+            del self._swept[gone]
+
+        keys = await asyncio.to_thread(lambda: {d: stat_key(d) for d, _root in dirs})
+        run = self._pick_for_git(keys)
 
         sem = asyncio.Semaphore(self.worker_pool)
 
         async def bound(dir_, root):
+            if dir_ not in run:
+                _key, cached, _at = self._swept[dir_]
+                reused = dict(cached)
+                reused["stale_days"] = _stale_days(reused["last_commit_at"])
+                return reused
             async with sem:
-                return await collect_one(dir_, root, self.git_timeout_s, self._commit_cache)
+                started = time.monotonic()
+                result = await collect_one(dir_, root, self.git_timeout_s, self._commit_cache)
+            if result is None:
+                self._swept.pop(dir_, None)
+            else:
+                self._swept[dir_] = (keys[dir_], dict(result), started)
+            return result
 
         results = await asyncio.gather(*(bound(d, r) for d, r in dirs))
         worktrees = [r for r in results if r is not None]
@@ -314,6 +433,29 @@ class WorktreesCollector(BaseCollector):
             self.ctx.latest_worktrees = merged_worktrees
 
         return {"worktrees": merged_worktrees}
+
+    def _pick_for_git(self, keys: dict[str, tuple | None]) -> set[str]:
+        """Paths to run `git status` on this tick: every worktree whose stat
+        key changed (or never ran), plus the least recently run of the rest.
+        The share of the rest is sized so each worktree runs once per
+        full_refresh_s: ceil(count * interval / full_refresh_s) per tick, and
+        anything already older than full_refresh_s runs regardless."""
+        now = time.monotonic()
+        run: set[str] = set()
+        same: list[tuple[float, str]] = []
+        for d, key in keys.items():
+            entry = self._swept.get(d)
+            if entry is None or key is None or entry[0] != key:
+                run.add(d)
+            elif self.full_refresh_s <= 0 or now - entry[2] >= self.full_refresh_s:
+                run.add(d)
+            else:
+                same.append((entry[2], d))
+        if self.full_refresh_s > 0:
+            share = math.ceil(len(keys) * self.interval_s / self.full_refresh_s)
+            same.sort()
+            run.update(d for _at, d in same[:share])
+        return run
 
     def _detect_commits(self, worktrees: list[dict]) -> None:
         if self.store is None:

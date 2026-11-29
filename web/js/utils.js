@@ -50,6 +50,14 @@ export function fmtAbsTime(iso) {
   return d.toISOString().replace("T", " ").slice(0, 19) + "Z";
 }
 
+// Age of a bead in seconds, from its stable created_at. The server sends no
+// age field: a value that changes every tick would make every bead patch
+// differ and re-send the whole list. Null when created_at is missing or bad.
+export function beadAgeS(bead, nowMs = Date.now()) {
+  const t = bead && bead.created_at ? Date.parse(bead.created_at) : NaN;
+  return Number.isNaN(t) ? null : Math.max(0, Math.floor((nowMs - t) / 1000));
+}
+
 export function fmtDuration(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return "--";
   seconds = Math.max(0, Math.round(seconds));

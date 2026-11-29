@@ -4,6 +4,7 @@ import * as modal from "./modal.js";
 import { setupSettingsGear } from "./settings.js";
 import { isUpdateBannerActive } from "./banner_priority.js";
 import { setupViews } from "./views.js";
+import { createStream } from "./stream.js";
 
 // ---------------- data source resolution ----------------
 // Three ways to run against a fixture instead of the live API (documented
@@ -654,17 +655,6 @@ async function fetchJSON(url) {
   return res.json();
 }
 
-async function loadSnapshot() {
-  const url = FIXTURE_MODE ? FIXTURE_PATH : SNAPSHOT_URL;
-  const data = await fetchJSON(url);
-  state.data = data;
-  window.__critdashData = data;
-  state.lastGoodAt = new Date();
-  checkVersion(data.version);
-  renderUpdateBanner();
-  renderAllPanels();
-}
-
 async function loadConfig() {
   try {
     state.layout = await fetchJSON(LAYOUT_URL);
@@ -682,95 +672,72 @@ async function loadConfig() {
   buildGrid(state.layout);
 }
 
-// ---------------- SSE ----------------
+// ---------------- live data ----------------
+// The stream, the snapshot fetch, the quiet-line watchdog and the bead redraw
+// live in stream.js (tested with fakes in stream.test.mjs). This file only
+// says how to apply data to the page.
 
-let es = null;
-let backoffMs = 1000;
-const BACKOFF_MAX = 30000;
+function applyFull(data) {
+  state.data = data;
+  window.__critdashData = data;
+  state.lastGoodAt = new Date();
+  checkVersion(data.version);
+  renderUpdateBanner();
+  renderAllPanels();
+}
+
+function applyPatch(msg) {
+  const touchedRoots = new Set();
+  for (const [path, value] of Object.entries(msg.paths || {})) {
+    if (!state.data) state.data = {};
+    setPath(state.data, path, value);
+    touchedRoots.add(path.split(".")[0]);
+  }
+  window.__critdashData = state.data;
+  state.lastGoodAt = new Date();
+  setConn("live");
+  if (touchedRoots.has("version")) checkVersion(state.data.version);
+  if (touchedRoots.has("update")) renderUpdateBanner();
+  renderPanelsForKeys(touchedRoots);
+}
+
+const stream = createStream({
+  streamUrl: STREAM_URL,
+  snapshotUrl: FIXTURE_MODE ? FIXTURE_PATH : SNAPSHOT_URL,
+  EventSource: window.EventSource,
+  fetch: (...a) => window.fetch(...a),
+  setTimeout: (...a) => window.setTimeout(...a),
+  clearTimeout: (...a) => window.clearTimeout(...a),
+  setInterval: (...a) => window.setInterval(...a),
+  clearInterval: (...a) => window.clearInterval(...a),
+  now: () => Date.now(),
+  hidden: () => document.hidden,
+  hasData: () => !!state.data,
+  applyFull,
+  applyPatch,
+  // A resync that matches: keep the data, redraw (widgets retry failed
+  // fetches on this render).
+  onMatch() {
+    state.lastGoodAt = new Date();
+    setConn("live");
+    renderAllPanels();
+  },
+  onVersion: checkVersion,
+  redrawBeads: () => renderPanelsForKeys(new Set(["beads"])),
+  setConn,
+  onError: (e) => console.error("[stream]", e),
+});
+
+function loadSnapshot() {
+  return stream.loadSnapshot();
+}
 
 function connectStream() {
   if (FIXTURE_MODE) return; // fixture mode has no backend to stream from
-  try {
-    es = new EventSource(STREAM_URL);
-  } catch (e) {
-    scheduleReconnect();
-    return;
-  }
-
-  es.addEventListener("open", () => {
-    backoffMs = 1000;
-    state.reconnectAttempt = 0;
-    setConn("live");
-  });
-
-  es.addEventListener("snapshot", (ev) => {
-    try {
-      state.data = JSON.parse(ev.data);
-      window.__critdashData = state.data;
-      state.lastGoodAt = new Date();
-      setConn("live");
-      checkVersion(state.data.version);
-      renderUpdateBanner();
-      renderAllPanels();
-    } catch (e) {
-      console.error("bad snapshot event", e);
-    }
-  });
-
-  es.addEventListener("patch", (ev) => {
-    try {
-      const msg = JSON.parse(ev.data);
-      const paths = msg.paths || {};
-      const touchedRoots = new Set();
-      for (const [path, value] of Object.entries(paths)) {
-        if (!state.data) state.data = {};
-        setPath(state.data, path, value);
-        touchedRoots.add(path.split(".")[0]);
-      }
-      window.__critdashData = state.data;
-      state.lastGoodAt = new Date();
-      setConn("live");
-      if (touchedRoots.has("version")) checkVersion(state.data.version);
-      if (touchedRoots.has("update")) renderUpdateBanner();
-      renderPanelsForKeys(touchedRoots);
-    } catch (e) {
-      console.error("bad patch event", e);
-    }
-  });
-
-  es.addEventListener("version", (ev) => {
-    try {
-      checkVersion(JSON.parse(ev.data));
-    } catch (e) {
-      console.error("bad version event", e);
-    }
-  });
-
-  es.addEventListener("ping", () => {
-    setConn("live");
-  });
-
-  es.addEventListener("error", () => {
-    setConn("reconnecting");
-    es.close();
-    scheduleReconnect();
-  });
+  stream.connect();
 }
 
-function scheduleReconnect() {
-  state.reconnectAttempt += 1;
-  const delay = Math.min(BACKOFF_MAX, backoffMs);
-  backoffMs = Math.min(BACKOFF_MAX, backoffMs * 2);
-  setTimeout(async () => {
-    if (state.reconnectAttempt > 3) setConn("offline");
-    try {
-      await loadSnapshot();
-    } catch (e) {
-      // still down; keep backing off
-    }
-    connectStream();
-  }, delay);
-}
+stream.startBeadRedraw();
 
 // ---------------- window selector ----------------
 

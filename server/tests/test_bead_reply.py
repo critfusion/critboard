@@ -499,22 +499,23 @@ def test_snapshot_settings_exposes_bead_reply_enabled(tmp_path, monkeypatch, fak
     assert client2.get("/api/snapshot").json()["settings"]["bead_reply_enabled"] is True
 
 
-def test_resync_published_snapshot_event_includes_settings(tmp_path, monkeypatch, fake_bd):
-    # Regression for the vanishing reply box: resync_loop (main.py) calls
-    # snap.publish_resync() every 60s, publishing a fresh "snapshot" SSE
-    # event that the frontend uses to replace state.data wholesale (see
-    # app.js). That event must carry "settings" -- including
-    # bead_reply_enabled -- just like the initial /api/stream frame and
-    # GET /api/snapshot, or a page open for over a minute silently loses the
-    # reply box (renderReplySection bails on !data.settings.bead_reply_enabled).
+def test_resync_event_matches_the_snapshot_that_carries_settings(tmp_path, monkeypatch, fake_bd):
+    # The frontend keeps the "settings" block (bead_reply_enabled, timezone)
+    # from the full snapshot body and no longer receives a full body on
+    # resync. A resync event whose aux hash equals the body's aux tells the
+    # client its settings are current; a different aux makes it re-fetch
+    # /api/snapshot. See SnapshotStore.aux_rev.
     client, _ = _build_client(tmp_path, monkeypatch, fake_bd, extra_sources=_enabled_sources())
     snap = client.app.state.snap
+    body = client.get("/api/snapshot").json()
+    assert body["settings"]["bead_reply_enabled"] is True
     queue = snap.subscribe()
     try:
         snap.publish_resync()
         event, data = queue.get_nowait()
-        assert event == "snapshot"
-        assert data["settings"]["bead_reply_enabled"] is True
+        assert event == "resync"
+        assert data["aux"] == body["aux"]
+        assert data["seq"] == body["seq"]
     finally:
         snap.unsubscribe(queue)
 
