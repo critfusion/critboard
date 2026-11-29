@@ -128,8 +128,8 @@ class SnapshotStore:
         self.seq = 0
         # Top-level keys whose id-keyed list is sent as a delta: key -> sub key.
         self._delta_lists = {"beads": "items"}
-        # path -> (ids in order, {id: canonical JSON}) of the list clients hold
-        self._lists: dict[str, tuple[list[str], dict[str, str]]] = {}
+        # path -> (ids in order, canonical JSON per item) of the list clients hold
+        self._lists: dict[str, tuple[list[str], list[str]]] = {}
 
     def close(self) -> None:
         """Server is shutting down: wake every SSE stream so it ends. An open
@@ -224,22 +224,18 @@ class SnapshotStore:
         list_path = f"{key}.{list_key}"
         items = value[list_key]
         ids = [str(i.get("id")) for i in items]
-        canon = {str(i.get("id")): _canon(i) for i in items}
-        prev = self._lists.get(list_path)
+        canon = [_canon(i) for i in items]
+        prev = self._lists.get(list_path)  # (ids, canon) of what clients hold
         deltas: dict[str, Any] = {}
-        if len(canon) != len(ids):  # duplicate ids: no delta is possible, send whole when it changed
-            self._lists.pop(list_path, None)
-            digest = hash(json.dumps(items))
-            if self._published.get(list_path) != digest:
-                paths[list_path] = items
-                hashes[list_path] = digest
-        elif prev is None:
-            paths[list_path] = items
-            self._lists[list_path] = (ids, canon)
-        elif ids != prev[0] or canon != prev[1]:
-            delta = self._item_delta(prev, ids, canon, items)
-            if len(json.dumps(delta)) < len(json.dumps(items)):
-                deltas[list_path] = delta
+        if prev != (ids, canon):
+            # A delta is keyed by id: it needs unique ids on both sides. With
+            # a duplicate id the whole list goes out.
+            if prev is not None and len(set(ids)) == len(ids) and len(set(prev[0])) == len(prev[0]):
+                delta = self._item_delta(prev, ids, canon, items)
+                if len(json.dumps(delta)) < len(json.dumps(items)):
+                    deltas[list_path] = delta
+                else:
+                    paths[list_path] = items
             else:
                 paths[list_path] = items
             self._lists[list_path] = (ids, canon)
@@ -253,20 +249,22 @@ class SnapshotStore:
         self._publish("patch", msg)
 
     @staticmethod
-    def _item_delta(prev, ids: list[str], canon: dict[str, str], items: list) -> dict:
-        old_ids, old_canon = prev
-        by_id = {str(i.get("id")): i for i in items}
-        upsert = [by_id[i] for i in ids if old_canon.get(i) != canon[i]]
-        remove = [i for i in old_ids if i not in canon]
+    def _item_delta(prev, ids: list[str], canon: list[str], items: list) -> dict:
+        old_ids, old_canon_list = prev
+        old_canon = dict(zip(old_ids, old_canon_list, strict=True))
+        new_canon = dict(zip(ids, canon, strict=True))
+        by_id = dict(zip(ids, items, strict=True))
+        upsert = [by_id[i] for i in ids if old_canon.get(i) != new_canon[i]]
+        remove = [i for i in old_ids if i not in new_canon]
         # The client keeps its old order, minus removals, and appends new ids.
-        expected = [i for i in old_ids if i in canon] + [i for i in ids if i not in old_canon]
+        expected = [i for i in old_ids if i in new_canon] + [i for i in ids if i not in old_canon]
         delta: dict[str, Any] = {"upsert": upsert, "remove": remove}
         if expected != ids:
             delta["order"] = ids
         return delta
 
     def list_digests(self) -> dict[str, str]:
-        return {p: list_digest([canon[i] for i in ids]) for p, (ids, canon) in self._lists.items()}
+        return {p: list_digest(canon) for p, (_ids, canon) in self._lists.items()}
 
     def update_nested(self, top_key: str, sub_key: str, value: Any, publish: bool = True) -> None:
         """Replace snapshot[top_key][sub_key] (e.g. usage.burn) and emit a

@@ -267,3 +267,30 @@ def test_duplicate_ids_fall_back_to_whole_list_patches():
     snap.update_path("beads", {**dup, "items": [_bead(1), _bead(1, title="x")]})
     [(_e, msg)] = _drain(q)
     assert "beads.items" in msg["paths"]
+
+
+def test_a_list_with_a_duplicate_id_then_clean_then_duplicate_again_reaches_the_client():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    held = {}
+    dup = {"stats": {}, "lanes": {}, "items": [_bead(1), _bead(1, title="second copy"), _bead(2)]}
+    clean = {"stats": {}, "lanes": {}, "items": [_bead(1), _bead(2)]}
+    for state in (dup, clean, dup):
+        snap.update_path("beads", state)
+        for msg in _patches(q):
+            _apply(held, msg)
+        assert held["beads"]["items"] == state["items"]
+    snap.publish_resync()
+    [data] = _patches(q)
+    from critdash.state import _canon, list_digest
+
+    assert data["lists"] == {"beads.items": list_digest([_canon(i) for i in dup["items"]])}
+
+
+def test_an_unchanged_duplicate_id_list_sends_nothing():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    dup = {"stats": {}, "lanes": {}, "items": [_bead(1), _bead(1)]}
+    snap.update_path("beads", dup)
+    snap.update_path("beads", dup)
+    assert len(_drain(q)) == 1
