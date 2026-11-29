@@ -104,6 +104,12 @@ async def _git_log_numstat(path: str, since: str, timeout: float) -> str | None:
     )
     try:
         stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        # shutdown: leave no child process behind (kill() on an exited child
+        # would raise and mask the cancel)
+        if proc.returncode is None:
+            proc.kill()
+        raise
     except TimeoutError:
         proc.kill()
         await proc.wait()
@@ -120,6 +126,12 @@ async def _git_simple(path: str, args: list[str], timeout: float) -> str | None:
     )
     try:
         stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        # shutdown: leave no child process behind (kill() on an exited child
+        # would raise and mask the cancel)
+        if proc.returncode is None:
+            proc.kill()
+        raise
     except TimeoutError:
         proc.kill()
         await proc.wait()

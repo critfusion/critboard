@@ -27,6 +27,9 @@ EMPTY_SOURCE_HEALTH = {
 }
 
 
+CLOSE_FRAME = ("close", None)
+
+
 def empty_snapshot(host: str) -> dict[str, Any]:
     return {
         "generated_at": now_iso(),
@@ -101,6 +104,16 @@ class SnapshotStore:
         self.snapshot: dict[str, Any] = empty_snapshot(host)
         self._subscribers: set[asyncio.Queue] = set()
         self._settings_provider: Callable[[], dict] | None = None
+        self.closed = False
+
+    def close(self) -> None:
+        """Server is shutting down: wake every SSE stream so it ends. An open
+        stream keeps uvicorn from finishing its own shutdown."""
+        self.closed = True
+        for q in self._subscribers:
+            while q.full():
+                q.get_nowait()  # a lagging client loses a frame, not its wake-up
+            q.put_nowait(CLOSE_FRAME)
 
     def set_settings_provider(self, provider: Callable[[], dict]) -> None:
         """Register the callable main.py uses to compute the "settings"

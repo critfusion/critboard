@@ -257,6 +257,12 @@ class RemoteCollector(BaseCollector):
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(input=probe_source.encode()), timeout=self.ssh_timeout_s
             )
+        except asyncio.CancelledError:
+            # shutdown: leave no child process behind (kill() on an exited child
+            # would raise and mask the cancel)
+            if proc.returncode is None:
+                proc.kill()
+            raise
         except TimeoutError:
             proc.kill()
             await proc.wait()
