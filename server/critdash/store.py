@@ -1007,7 +1007,8 @@ class Store:
         counted."""
         with self._lock:
             return self._conn.execute(
-                """SELECT session_id, COUNT(DISTINCT agent_id) AS n FROM usage_events INDEXED BY idx_usage_events_ts
+                """SELECT session_id, COUNT(DISTINCT agent_id) AS n
+                   FROM usage_events INDEXED BY idx_usage_events_ts
                    WHERE is_sidechain = 1 AND ts >= ? AND session_id IS NOT NULL
                      AND agent_id IS NOT NULL
                    GROUP BY session_id""",
