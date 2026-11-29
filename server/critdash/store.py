@@ -693,7 +693,8 @@ class Store:
                         COALESCE(SUM(output),0) AS output,
                         COALESCE(SUM(cache_read),0) AS cache_read,
                         COALESCE(SUM(cache_write_5m + cache_write_1h),0) AS cache_write
-                    FROM usage_events WHERE ts >= ? AND session_id IS NOT NULL
+                    FROM usage_events INDEXED BY idx_usage_events_ts
+                    WHERE ts >= ? AND session_id IS NOT NULL
                     GROUP BY session_id""",
                 (since_iso,),
             ).fetchall()
@@ -777,6 +778,9 @@ class Store:
 
     def usage_by_session(self, since_iso: str | None = None) -> list[sqlite3.Row]:
         where = "WHERE ts >= ?" if since_iso else ""
+        # Without this hint the planner scans the whole table through the session
+        # index to avoid a sort, even when `ts >= ?` matches few rows.
+        indexed = "INDEXED BY idx_usage_events_ts" if since_iso else ""
         params = [since_iso] if since_iso else []
         with self._lock:
             return self._conn.execute(
@@ -784,7 +788,7 @@ class Store:
                         COALESCE(SUM(input+output+cache_read+cache_write_5m+cache_write_1h),0) AS total,
                         COALESCE(SUM(cost_usd),0.0) AS cost_usd,
                         COUNT(*) AS messages
-                    FROM usage_events {where} GROUP BY session_id""",
+                    FROM usage_events {indexed} {where} GROUP BY session_id""",
                 params,
             ).fetchall()
 
@@ -984,13 +988,14 @@ class Store:
         """Newest main-session row per session. `since_iso` bounds the scan to
         the ts index range, so a session idle since before it is absent."""
         where = "AND ts >= ?" if since_iso else ""
+        indexed = "INDEXED BY idx_usage_events_ts" if since_iso else ""
         params = (since_iso,) if since_iso else ()
         with self._lock:
             return self._conn.execute(
                 f"""SELECT session_id, model, ts FROM (
                        SELECT session_id, model, ts,
                               ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ts DESC) AS rn
-                       FROM usage_events WHERE session_id IS NOT NULL AND is_sidechain = 0 {where}
+                       FROM usage_events {indexed} WHERE session_id IS NOT NULL AND is_sidechain = 0 {where}
                    ) WHERE rn = 1""",  # where is a fixed fragment, never caller text
                 params,
             ).fetchall()
@@ -1002,7 +1007,7 @@ class Store:
         counted."""
         with self._lock:
             return self._conn.execute(
-                """SELECT session_id, COUNT(DISTINCT agent_id) AS n FROM usage_events
+                """SELECT session_id, COUNT(DISTINCT agent_id) AS n FROM usage_events INDEXED BY idx_usage_events_ts
                    WHERE is_sidechain = 1 AND ts >= ? AND session_id IS NOT NULL
                      AND agent_id IS NOT NULL
                    GROUP BY session_id""",

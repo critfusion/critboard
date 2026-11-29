@@ -1495,3 +1495,22 @@ async def test_rows_before_resets_after_a_mid_file_flush(tmp_path, tmp_store, mo
     # b0 was flushed with an offset that covers it; b1 was not, so it must be gone
     assert stored_b == ["b0"]
     assert offset_b is not None and offset_b[1] == len(b_lines[0].encode())
+
+
+def test_session_queries_use_the_ts_index_not_a_full_scan(tmp_store):
+    """Without INDEXED BY the planner walks the whole table through the
+    session index for these GROUP BY queries, even for a one-day range."""
+    tmp_store.insert_usage_events([_opus_row("a", 1.0)])
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
+    since = "2026-09-17T00:00:00Z"
+    tmp_store.usage_by_session(since)
+    tmp_store.usage_category_by_session(since)
+    tmp_store.usage_last_activity_by_session(since)
+    tmp_store.usage_sidechain_recent_counts(since)
+    tmp_store._conn.set_trace_callback(None)
+    queries = [q for q in seen if q.lstrip().upper().startswith("SELECT") and "usage_events" in q]
+    assert len(queries) == 4
+    for q in queries:
+        plan = " ".join(r[3] for r in tmp_store._conn.execute("EXPLAIN QUERY PLAN " + q))
+        assert "idx_usage_events_ts" in plan, plan
