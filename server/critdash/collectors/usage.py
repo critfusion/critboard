@@ -39,6 +39,7 @@ from . import BaseCollector
 
 _PROJECT_DIR_CACHE: dict[str, str] = {}
 _INGEST_BATCH_ROWS = 5000
+_READ_BLOCK_BYTES = 4 * 1024 * 1024
 
 
 def decode_project_dir(dirname: str) -> str:
@@ -458,35 +459,38 @@ class UsageCollector(BaseCollector):
                 stem = os.path.basename(path)[: -len(".jsonl")]
                 file_agent_id = stem[len("agent-"):] if stem.startswith("agent-") else stem
 
+            # Bounded reads: the first backfill meets transcripts of hundreds
+            # of MB, and parsing one whole file into dicts at once peaked
+            # at gigabytes. The offset only ever advances past a complete
+            # line, and a flush commits the rows with the offset they cover.
+            consumed = offset
+            carry = b""
             with open(path, "rb") as f:
                 f.seek(offset)
-                chunk = f.read()
-
-            # only advance the offset past the last complete line
-            last_nl = chunk.rfind(b"\n")
-            if last_nl == -1:
-                new_offsets.append((path, inode, offset, st.st_mtime))
-                continue
-            usable = chunk[: last_nl + 1]
-            new_offset = offset + len(usable)
-
-            for doc in parse_jsonl_bytes(usable):
-                row = extract_usage_row(doc, project, project_path, pricing)
-                if row is not None:
-                    row["host"] = self.host
-                    if subagent:
-                        row["is_sidechain"] = 1
-                        row["agent_id"] = row["agent_id"] or file_agent_id
-                    new_rows.append(row)
-            new_offsets.append((path, inode, new_offset, st.st_mtime))
-
-            # One transaction per batch, not per file: rows land before their
-            # offsets in the same commit, so a stop mid-backfill re-reads the
-            # file instead of skipping its rows. The batch cap bounds memory
-            # during the first full backfill.
-            if len(new_rows) >= _INGEST_BATCH_ROWS:
-                inserted += self.store.apply_ingest(new_rows, new_offsets)
-                new_rows, new_offsets = [], []
+                while block := f.read(_READ_BLOCK_BYTES):
+                    data = carry + block
+                    last_nl = data.rfind(b"\n")
+                    if last_nl == -1:
+                        carry = data
+                        continue
+                    usable, carry = data[: last_nl + 1], data[last_nl + 1:]
+                    consumed += len(usable)
+                    for doc in parse_jsonl_bytes(usable):
+                        row = extract_usage_row(doc, project, project_path, pricing)
+                        if row is not None:
+                            row["host"] = self.host
+                            if subagent:
+                                row["is_sidechain"] = 1
+                                row["agent_id"] = row["agent_id"] or file_agent_id
+                            new_rows.append(row)
+                    # One transaction per batch, not per file: rows land before
+                    # their offsets in the same commit, so a stop mid-backfill
+                    # re-reads the file instead of skipping its rows.
+                    if len(new_rows) >= _INGEST_BATCH_ROWS:
+                        new_offsets.append((path, inode, consumed, st.st_mtime))
+                        inserted += self.store.apply_ingest(new_rows, new_offsets)
+                        new_rows, new_offsets = [], []
+            new_offsets.append((path, inode, consumed, st.st_mtime))
 
         inserted += self.store.apply_ingest(new_rows, new_offsets)
         return inserted

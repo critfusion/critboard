@@ -969,3 +969,36 @@ def test_cursor_missing_db_gives_no_claims(tmp_path):
 def test_claude_bd_herdr_single_arg_subcommands_not_counted(tmp_path, cmd):
     p = write(tmp_path / "s.jsonl", claude_lines(("t1", cmd, BOUND_OK, False)))
     assert resolve_session_bead("claude", [p], {}) == []
+
+
+def test_claude_scan_reads_in_bounded_chunks_and_finds_the_same_claims(tmp_path, monkeypatch):
+    import critdash.collectors.bead_sessions as bs
+
+    text = claude_lines(
+        ("t1", "bd update demo-a --claim", CLAIM_OK, False),
+        ("t2", "bd update demo-b --claim", CLAIM_OK_B, False),
+        ("t3", "bd close demo-a", CLOSE_OK, False),
+    )
+    p = write(tmp_path / "s.jsonl", text)
+    whole = resolve_session_bead("claude", [p], {})
+
+    monkeypatch.setattr(bs, "_SCAN_CHUNK_BYTES", 37)  # lines straddle many chunks
+    sizes = []
+    real_open = open
+
+    def spy_open(path, mode="r", *a, **k):
+        f = real_open(path, mode, *a, **k)
+        real_read = f.read
+        f.read = lambda n=-1: (sizes.append(n), real_read(n))[1]
+        return f
+
+    monkeypatch.setattr("builtins.open", spy_open)
+    cache: dict = {}
+    assert resolve_session_bead("claude", [p], cache) == whole
+    assert _ids(whole) == ["demo-b"]
+    assert sizes and all(n == 37 for n in sizes)  # never an unbounded read()
+
+    # appended lines after a chunked first scan are picked up from the saved offset
+    with real_open(p, "a") as f:
+        f.write(claude_lines(("t4", "bd update demo-a --claim", CLAIM_OK, False)))
+    assert set(_ids(resolve_session_bead("claude", [p], cache))) == {"demo-a", "demo-b"}

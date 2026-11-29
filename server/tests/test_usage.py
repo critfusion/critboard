@@ -1178,3 +1178,61 @@ async def test_idle_tick_reuses_rollups_and_a_change_rebuilds_them(tmp_path, tmp
     c._now = lambda: now + timedelta(minutes=1)
     await c.collect()
     assert [q for q in seen if "usage_events" in q and "SUM" in q]
+
+
+@pytest.mark.asyncio
+async def test_ingest_reads_in_small_blocks_and_flushes_mid_file(tmp_path, tmp_store, monkeypatch):
+    import critdash.collectors.usage as usage_mod
+
+    monkeypatch.setattr(usage_mod, "_READ_BLOCK_BYTES", 64)  # each line spans several blocks
+    monkeypatch.setattr(usage_mod, "_INGEST_BATCH_ROWS", 2)  # flush inside the file
+    lines = [_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") for i in range(5)]
+    glob_ = _make_tree(tmp_path, main_lines=lines)
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    with path.open("a") as f:
+        f.write(_assistant_line("m5", "2026-10-01T10:05:00.000Z")[:40])  # no newline yet: partial line
+
+    calls = []
+    real = tmp_store.apply_ingest
+    monkeypatch.setattr(tmp_store, "apply_ingest", lambda r, o: (calls.append(len(r)), real(r, o))[1])
+    assert (await _usage_collector(tmp_store, glob_).collect())["_inserted"] == 5
+    assert len(calls) >= 3  # mid-file flushes, then the closing one
+    complete = len("\n".join(lines).encode()) + 1
+    assert tmp_store.get_offset(str(path))[1] == complete  # stops before the partial line
+
+    with path.open("a") as f:
+        f.write(_assistant_line("m5", "2026-10-01T10:05:00.000Z")[40:] + "\n")
+    assert (await _usage_collector(tmp_store, glob_).collect())["_inserted"] == 1
+    assert len(_rows(tmp_store)) == 6
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_a_mid_file_flush_resumes_without_loss_or_duplicates(
+    tmp_path, tmp_store, monkeypatch
+):
+    import critdash.collectors.usage as usage_mod
+
+    monkeypatch.setattr(usage_mod, "_READ_BLOCK_BYTES", 64)
+    monkeypatch.setattr(usage_mod, "_INGEST_BATCH_ROWS", 2)
+    lines = [_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") for i in range(6)]
+    glob_ = _make_tree(tmp_path, main_lines=lines)
+    path = str(tmp_path / PROJ_DIR / f"{PARENT}.jsonl")
+
+    real = tmp_store.apply_ingest
+    n = {"calls": 0}
+
+    def flaky(rows, offsets):
+        n["calls"] += 1
+        if n["calls"] == 2:
+            raise RuntimeError("stop")
+        return real(rows, offsets)
+
+    with monkeypatch.context() as m:
+        m.setattr(tmp_store, "apply_ingest", flaky)
+        with pytest.raises(RuntimeError):
+            await _usage_collector(tmp_store, glob_).collect()
+    stored = len(_rows(tmp_store))
+    assert 0 < stored < 6  # the first flush landed, with an offset that covers exactly those rows
+    assert tmp_store.get_offset(path)[1] > 0
+    await _usage_collector(tmp_store, glob_).collect()
+    assert len(_rows(tmp_store)) == 6
