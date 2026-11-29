@@ -78,7 +78,8 @@ function agentCard(a, data) {
 
   const statusRow = el("div", { style: "display:flex; justify-content:space-between; font-size:10px;" }, [
     el("span", { class: "dim" }, (a.status || "unknown").toUpperCase()),
-    el("span", { class: "faint mono" }, since !== null ? fmtDuration(since) : "--"),
+    el("span", { class: "faint mono", ...(since !== null ? { "data-since": a.status_since } : {}) },
+      since !== null ? fmtDuration(since) : "--"),
   ]);
 
   const metrics = el("div", { style: "display:flex; justify-content:space-between; align-items:baseline; margin-top:2px;" }, [
@@ -89,7 +90,10 @@ function agentCard(a, data) {
 
   const footer = el("div", { style: "display:flex; justify-content:space-between; font-size:9px;" }, [
     el("span", { class: "faint mono" }, a.model || "-"),
-    el("span", { class: "faint mono" }, `${a.subagents_active ?? 0} sub · ${fmtRelTime(a.last_activity)}`),
+    el("span", { class: "faint mono" }, [
+      `${a.subagents_active ?? 0} sub · `,
+      el("span", { "data-t": a.last_activity || "" }, fmtRelTime(a.last_activity)),
+    ]),
   ]);
 
   card.appendChild(head);
@@ -129,5 +133,21 @@ export default {
     });
     for (const a of list) grid.appendChild(agentCard(a, data));
     container.appendChild(grid);
+
+    // Unchanged agent patches are not re-sent, so the relative times would
+    // freeze between real changes: refresh them locally.
+    clearInterval(container.__tickTimer);
+    container.__tickTimer = setInterval(() => {
+      if (!container.isConnected) {
+        clearInterval(container.__tickTimer);
+        return;
+      }
+      container.querySelectorAll("[data-t]").forEach((n) => {
+        n.textContent = fmtRelTime(n.getAttribute("data-t") || null);
+      });
+      container.querySelectorAll("[data-since]").forEach((n) => {
+        n.textContent = fmtDuration((Date.now() - new Date(n.getAttribute("data-since")).getTime()) / 1000);
+      });
+    }, 5000);
   },
 };

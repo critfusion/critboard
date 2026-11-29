@@ -44,6 +44,7 @@ from . import BaseCollector
 from .usage import parse_jsonl_bytes, project_name_from_dir
 
 _ANALYTICS_OFFSET_PREFIX = "analytics::"
+_READ_BLOCK_BYTES = 4 * 1024 * 1024
 
 
 def parse_doc_for_analytics(
@@ -163,6 +164,8 @@ class AnalyticsCollector(BaseCollector):
         new_call_rows: list[dict] = []
         api_error_rows: list[dict] = []
         pending_tool_use: dict[str, dict] = {}
+        stored = self.store.all_offsets()
+        new_offsets: list[tuple[str, int, int, float]] = []
 
         for path in files:
             try:
@@ -171,34 +174,39 @@ class AnalyticsCollector(BaseCollector):
                 continue
             inode, size = st.st_ino, st.st_size
             offset_key = _ANALYTICS_OFFSET_PREFIX + path
-            prev = self.store.get_offset(offset_key)
+            prev = stored.get(offset_key)
             offset = 0
             if prev is not None:
-                prev_inode, prev_offset, _prev_mtime = prev
+                prev_inode, prev_offset, prev_mtime = prev
                 if prev_inode == inode and prev_offset <= size:
+                    if prev_offset == size and prev_mtime == st.st_mtime:
+                        continue  # unchanged since the last tick
                     offset = prev_offset
 
             if offset >= size:
-                self.store.set_offset(offset_key, inode, size, st.st_mtime)
+                new_offsets.append((offset_key, inode, size, st.st_mtime))
                 continue
 
+            # Bounded reads (see UsageCollector._ingest): a first backfill of a
+            # transcript of hundreds of MB must not be parsed in one piece.
+            consumed = offset
+            carry = b""
             with open(path, "rb") as f:
                 f.seek(offset)
-                chunk = f.read()
+                while block := f.read(_READ_BLOCK_BYTES):
+                    data = carry + block
+                    last_nl = data.rfind(b"\n")
+                    if last_nl == -1:
+                        carry = data
+                        continue
+                    usable, carry = data[: last_nl + 1], data[last_nl + 1:]
+                    consumed += len(usable)
+                    for doc in parse_jsonl_bytes(usable):
+                        calls, api_errs = parse_doc_for_analytics(doc, self.host, pending_tool_use)
+                        new_call_rows.extend(calls)
+                        api_error_rows.extend(api_errs)
 
-            last_nl = chunk.rfind(b"\n")
-            if last_nl == -1:
-                self.store.set_offset(offset_key, inode, offset, st.st_mtime)
-                continue
-            usable = chunk[: last_nl + 1]
-            new_offset = offset + len(usable)
-
-            for doc in parse_jsonl_bytes(usable):
-                calls, api_errs = parse_doc_for_analytics(doc, self.host, pending_tool_use)
-                new_call_rows.extend(calls)
-                api_error_rows.extend(api_errs)
-
-            self.store.set_offset(offset_key, inode, new_offset, st.st_mtime)
+            new_offsets.append((offset_key, inode, consumed, st.st_mtime))
 
         # cross-poll error matches: a tool_use inserted in an earlier poll,
         # its error only showing up now. Try to correct that already-stored
@@ -218,6 +226,8 @@ class AnalyticsCollector(BaseCollector):
                 self.store.insert_tool_call_events([r])
         if api_error_rows:
             self.store.insert_api_error_events(api_error_rows)
+        # rows land before the offsets move; one transaction for all files
+        self.store.set_offsets(new_offsets)
 
     # -- rollup -----------------------------------------------------------
 

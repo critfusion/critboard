@@ -83,6 +83,12 @@ async def _git(dir_: str, args: list[str], timeout: float) -> str | None:
     )
     try:
         stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        # shutdown: leave no child process behind (kill() on an exited child
+        # would raise and mask the cancel)
+        if proc.returncode is None:
+            proc.kill()
+        raise
     except TimeoutError:
         proc.kill()
         await proc.wait()
@@ -144,27 +150,54 @@ def _parse_status_v2(porcelain: str) -> tuple[int, int, int, str | None, str | N
     return dirty, untracked, staged, branch, upstream, ahead, behind
 
 
-async def collect_one(dir_: str, root: str, timeout: float) -> dict | None:
+def _status_oid(porcelain: str) -> str | None:
+    """The HEAD commit id from `# branch.oid <sha>` (None on an unborn branch)."""
+    for line in porcelain.splitlines():
+        if line.startswith("# branch.oid "):
+            oid = line[len("# branch.oid "):]
+            return None if oid == "(initial)" else oid
+        if not line.startswith("#"):
+            break
+    return None
+
+
+async def collect_one(
+    dir_: str, root: str, timeout: float, commit_cache: dict[str, tuple[str, list[str]]] | None = None,
+) -> dict | None:
+    """`commit_cache` maps path -> (HEAD sha, log -1 fields). The HEAD sha
+    comes free in the status output, so `git log -1` runs only when HEAD moved.
+    Dirty state, ahead/behind and staleness are recomputed every call."""
     status_raw = await _git(dir_, ["status", "--porcelain=v2", "--branch"], timeout)
     if status_raw is None:
         return None
     dirty, untracked, staged, branch, upstream, ahead, behind = _parse_status_v2(status_raw)
 
-    log = await _git(
-        dir_, ["log", "-1", "--format=%h\x1f%H\x1f%ct\x1f%an\x1f%s"], timeout
-    )
+    oid = _status_oid(status_raw)
+    cached = commit_cache.get(dir_) if commit_cache is not None else None
+    if cached is not None and oid is not None and cached[0] == oid:
+        parts: list[str] | None = cached[1]
+    else:
+        log = await _git(
+            dir_, ["log", "-1", "--format=%h\x1f%H\x1f%ct\x1f%an\x1f%s"], timeout
+        )
+        parts = log.split("\x1f") if log else None
+        if parts is not None and len(parts) != 5:
+            parts = None
+        if commit_cache is not None:
+            if parts is not None and oid is not None:
+                commit_cache[dir_] = (oid, parts)
+            else:
+                commit_cache.pop(dir_, None)
     head = last_commit_sha = last_commit_at = last_commit_msg = last_commit_author = None
     stale_days = None
-    if log:
-        parts = log.split("\x1f")
-        if len(parts) == 5:
-            head, last_commit_sha, epoch_s, last_commit_author, last_commit_msg = parts
-            try:
-                dt = datetime.fromtimestamp(int(epoch_s), tz=UTC)
-                last_commit_at = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                stale_days = (datetime.now(UTC) - dt).days
-            except ValueError:
-                pass
+    if parts is not None:
+        head, last_commit_sha, epoch_s, last_commit_author, last_commit_msg = parts
+        try:
+            dt = datetime.fromtimestamp(int(epoch_s), tz=UTC)
+            last_commit_at = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            stale_days = (datetime.now(UTC) - dt).days
+        except ValueError:
+            pass
 
     if branch is None:
         branch = head or "HEAD"
@@ -214,6 +247,7 @@ class WorktreesCollector(BaseCollector):
         self.prune_dirs = set(prune_dirs) if prune_dirs is not None else set(DEFAULT_PRUNE_DIRS)
         self.host = host
         self._prev_heads: dict[str, str] = {}
+        self._commit_cache: dict[str, tuple[str, list[str]]] = {}
 
     async def collect(self) -> dict:
         # repo_roots can legitimately overlap (e.g. sources.json lists both
@@ -226,12 +260,14 @@ class WorktreesCollector(BaseCollector):
             for d in find_git_dirs(root, max_depth=self.max_depth, prune_dirs=self.prune_dirs):
                 seen.setdefault(d, root)
         dirs = list(seen.items())
+        for gone in self._commit_cache.keys() - seen.keys():
+            del self._commit_cache[gone]  # a removed worktree must not pin its entry
 
         sem = asyncio.Semaphore(self.worker_pool)
 
         async def bound(dir_, root):
             async with sem:
-                return await collect_one(dir_, root, self.git_timeout_s)
+                return await collect_one(dir_, root, self.git_timeout_s, self._commit_cache)
 
         results = await asyncio.gather(*(bound(d, r) for d, r in dirs))
         worktrees = [r for r in results if r is not None]

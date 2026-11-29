@@ -674,7 +674,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=$SERVER_DIR
-ExecStart=$SERVER_DIR/.venv/bin/uvicorn critdash.main:app --host $BIND --port $PORT
+ExecStart=$SERVER_DIR/.venv/bin/uvicorn critdash.main:app --host $BIND --port $PORT --timeout-graceful-shutdown 3
 Restart=always
 RestartSec=3
 TimeoutStopSec=10

@@ -50,6 +50,7 @@ __all__ = [
 ]
 
 logger = logging.getLogger("critdash")
+_SHUTDOWN_WAIT_S = 2.0
 logging.basicConfig(level=os.environ.get("CRITDASH_LOG_LEVEL", "INFO"))
 
 # Route modules, in registration order. tests/test_route_map.py pins it.
@@ -82,6 +83,7 @@ def build_app() -> FastAPI:
 
     _recosted_rows = store.recost_all(_recost)
     logger.info("recosted %d historical usage_events rows against config/pricing.json", _recosted_rows)
+    store.checkpoint()  # shrink the WAL left by the previous run before collectors start
 
     version_tracker = VersionTracker(config.dashboard_root)
     snap.set_version(version_tracker.to_dict(), publish=False)
@@ -98,9 +100,17 @@ def build_app() -> FastAPI:
         for loop in loops:
             background_tasks.append(asyncio.create_task(loop()))
         yield
+        snap.close()  # end the SSE streams
         for t in background_tasks:
             t.cancel()
-        await scheduler.stop()
+        # Cancel AND await, bounded: a task stuck in a subprocess or a worker
+        # thread must not hold the shutdown past systemd's stop timeout.
+        if background_tasks:
+            await asyncio.wait(background_tasks, timeout=_SHUTDOWN_WAIT_S)
+        try:
+            await asyncio.wait_for(scheduler.stop(), timeout=_SHUTDOWN_WAIT_S)
+        except TimeoutError:
+            logger.warning("scheduler did not stop within %ss", _SHUTDOWN_WAIT_S)
         store.close()
 
     app = FastAPI(title="CritBoard", lifespan=lifespan)

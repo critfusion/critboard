@@ -202,3 +202,38 @@ def test_find_git_dirs_respects_max_depth(tmp_path):
     found = find_git_dirs(str(root), max_depth=2)
     assert str(shallow) in found
     assert str(deep_parent) not in found
+
+
+@pytest.mark.asyncio
+async def test_collect_one_skips_git_log_while_head_is_unchanged(tmp_path, monkeypatch):
+    import critdash.collectors.worktrees as wt_mod
+
+    repo = make_repo(tmp_path / "cached")
+    calls = []
+    real = wt_mod._git
+
+    async def spy(dir_, args, timeout):
+        calls.append(args[0])
+        return await real(dir_, args, timeout)
+
+    monkeypatch.setattr(wt_mod, "_git", spy)
+    cache: dict = {}
+    first = await collect_one(str(repo), str(tmp_path), 5.0, cache)
+    assert calls == ["status", "log"]
+
+    # dirty state is live; the commit fields come from the cache
+    (repo / "a.txt").write_text("changed\n")
+    calls.clear()
+    second = await collect_one(str(repo), str(tmp_path), 5.0, cache)
+    assert calls == ["status"]
+    assert second["dirty"] == 1
+    assert {k: second[k] for k in ("head", "last_commit_msg", "last_commit_author", "last_commit_at")} == {
+        k: first[k] for k in ("head", "last_commit_msg", "last_commit_author", "last_commit_at")
+    }
+
+    # a new commit moves HEAD: log runs again
+    _git(repo, "commit", "-qam", "second commit")
+    calls.clear()
+    third = await collect_one(str(repo), str(tmp_path), 5.0, cache)
+    assert calls == ["status", "log"]
+    assert third["last_commit_msg"] == "second commit"

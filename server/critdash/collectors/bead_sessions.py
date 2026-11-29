@@ -1022,6 +1022,9 @@ _EXTRACTORS = {
 BEAD_TRACKED_KINDS = frozenset(_EXTRACTORS)
 
 
+_SCAN_CHUNK_BYTES = 8 * 1024 * 1024
+
+
 def _scan_one_file(path: str, cache: dict[str, _FileState], extractor) -> _FileState | None:
     try:
         st = os.stat(path)
@@ -1035,19 +1038,19 @@ def _scan_one_file(path: str, cache: dict[str, _FileState], extractor) -> _FileS
     if st.st_size <= state.offset:
         state.size = st.st_size
         return state
+    state.size = st.st_size
     try:
         with open(path, "rb") as f:
             f.seek(state.offset)
-            chunk = f.read()
+            # Bounded reads: a first scan of a transcript of hundreds of MB
+            # must not hold the whole file (plus its split copy) in memory.
+            while chunk := f.read(_SCAN_CHUNK_BYTES):
+                parts = (state.tail_buf + chunk).split(b"\n")
+                state.tail_buf = parts[-1]
+                state.offset += len(chunk)
+                extractor.feed(state, parts[:-1])
     except OSError:
         return state
-    data = state.tail_buf + chunk
-    parts = data.split(b"\n")
-    state.tail_buf = parts[-1]
-    lines = parts[:-1]
-    state.offset += len(chunk)
-    state.size = st.st_size
-    extractor.feed(state, lines)
     return state
 
 

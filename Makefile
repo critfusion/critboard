@@ -16,7 +16,7 @@ run: ## Run the dashboard in the foreground (Ctrl-C to stop). Needs `make instal
 		echo "Makefile: ERROR: venv not set up (server/.venv/bin/uvicorn missing). Run 'make install' first." >&2; \
 		exit 1; \
 	fi
-	cd server && .venv/bin/uvicorn critdash.main:app --host $(BIND) --port $(PORT)
+	cd server && .venv/bin/uvicorn critdash.main:app --host $(BIND) --port $(PORT) --timeout-graceful-shutdown 3
 
 test: ## Run the backend test suite. Uses server/.venv if it's set up, else falls back to uv.
 	@if [ -x server/.venv/bin/pytest ]; then \

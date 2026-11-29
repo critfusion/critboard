@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import bead_reply as bead_reply_mod
+from ..state import CLOSE_FRAME
 from . import Deps
 from ._common import _read_layout_timezone
 
@@ -70,11 +71,13 @@ def register(app: FastAPI, d: Deps) -> None:
                 # get "settings" from the provider registered above with
                 # snap.set_settings_provider(_settings_block).
                 yield _sse_format("snapshot", _snapshot_with_settings())
-                while True:
+                while not snap.closed:
                     if await request.is_disconnected():
                         break
                     try:
                         event, data = await asyncio.wait_for(queue.get(), timeout=20.0)
+                        if (event, data) == CLOSE_FRAME:
+                            break
                         yield _sse_format(event, data)
                     except TimeoutError:
                         continue

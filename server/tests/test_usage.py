@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -314,6 +315,45 @@ def test_recost_all_rewrites_cost_from_stored_token_columns(tmp_store):
     assert updated == 1
     totals = tmp_store.usage_totals()
     assert round(totals["cost_usd"], 2) == 30.0  # not the stale 999.0
+
+
+def _opus_row(mid, cost):
+    return dict(
+        message_id=mid, ts="2026-09-18T00:00:00Z", session_id="s1", project="p",
+        project_path="/p", model="claude-opus-5", input=1_000_000, output=1_000_000,
+        cache_read=0, cache_write_5m=0, cache_write_1h=0, speed=None,
+        is_sidechain=0, web_searches=0, cost_usd=cost,
+    )
+
+
+def test_recost_with_unchanged_pricing_writes_zero_rows(tmp_store):
+    def cost_fn(model, inp, out, cache_read, cw5m, cw1h, speed):
+        return inp / 1_000_000 * 5.0 + out / 1_000_000 * 25.0
+
+    tmp_store.insert_usage_events([_opus_row("a", 30.0), _opus_row("b", 999.0)])
+    assert tmp_store.recost_all(cost_fn) == 1  # only the stale row
+    before = tmp_store._conn.total_changes
+    assert tmp_store.recost_all(cost_fn) == 0
+    assert tmp_store._conn.total_changes == before
+    assert not tmp_store._conn.in_transaction  # nothing left open to pin a snapshot
+
+
+def test_recost_reads_every_chunk(tmp_store, monkeypatch):
+    import critdash.store as store_mod
+
+    monkeypatch.setattr(store_mod, "_RECOST_CHUNK", 2)
+    tmp_store.insert_usage_events([_opus_row(f"m{i}", 1.0) for i in range(5)])
+    assert tmp_store.recost_all(lambda *a: 30.0) == 5
+
+
+def test_checkpoint_truncates_the_wal_and_limit_is_set(tmp_store):
+    assert tmp_store._conn.execute("PRAGMA journal_size_limit").fetchone()[0] == 64 * 1024 * 1024
+    tmp_store.insert_usage_events([_opus_row(f"m{i}", 1.0) for i in range(50)])
+    wal = tmp_store.db_path.with_name(tmp_store.db_path.name + "-wal")
+    assert wal.stat().st_size > 0
+    busy, _frames, _done = tmp_store.checkpoint()
+    assert busy == 0
+    assert wal.stat().st_size == 0
 
 
 # -- store.zero_fill_hourly / zero_fill_daily (pure function unit tests) ----
@@ -989,27 +1029,24 @@ async def test_collect_keeps_the_event_loop_responsive_while_rollups_run(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_ingest_inserts_rows_before_the_offset_advances(tmp_path, tmp_store, monkeypatch):
-    """Crash safety: a stop after the insert but before the offset save must
-    re-read the file (rows deduped), and a stop before the insert must not
-    leave the offset past rows that were never stored."""
+async def test_ingest_rows_and_offsets_commit_together(tmp_path, tmp_store, monkeypatch):
+    """Crash safety: rows and their offsets share one transaction. A failure
+    on the offset write rolls the rows back too, so the offset can never sit
+    past rows that were not stored, and the rerun loses nothing."""
     lines = [_assistant_line("m1", "2026-10-01T10:00:00.000Z"),
              _assistant_line("m2", "2026-10-01T10:01:00.000Z")]
     glob_ = _make_tree(tmp_path, main_lines=lines)
     path = str(tmp_path / PROJ_DIR / f"{PARENT}.jsonl")
 
-    def boom(*a, **k):
-        raise RuntimeError("stop")
-
     with monkeypatch.context() as m:
-        m.setattr(tmp_store, "set_offset", boom)
-        with pytest.raises(RuntimeError):
+        m.setattr(type(tmp_store), "_OFFSET_UPSERT", "INSERT INTO no_such_table VALUES (?, ?, ?, ?)")
+        with pytest.raises(sqlite3.OperationalError):
             await _usage_collector(tmp_store, glob_).collect()
-    assert len(_rows(tmp_store)) == 2  # rows landed before the failed offset save
+    assert len(_rows(tmp_store)) == 0  # rolled back with the failed offset write
     assert tmp_store.get_offset(path) is None
 
-    result = await _usage_collector(tmp_store, glob_).collect()  # restart re-reads the file
-    assert result["_inserted"] == 0  # duplicates rejected, nothing lost
+    result = await _usage_collector(tmp_store, glob_).collect()
+    assert result["_inserted"] == 2
     assert len(_rows(tmp_store)) == 2
     assert tmp_store.get_offset(path) is not None
 
@@ -1025,12 +1062,45 @@ async def test_failed_insert_leaves_offset_unset_and_rerun_loses_nothing(tmp_pat
         raise RuntimeError("stop")
 
     with monkeypatch.context() as m:
-        m.setattr(tmp_store, "insert_usage_events", boom)
+        m.setattr(tmp_store, "apply_ingest", boom)
         with pytest.raises(RuntimeError):
             await _usage_collector(tmp_store, glob_).collect()
     assert tmp_store.get_offset(path) is None
     assert (await _usage_collector(tmp_store, glob_).collect())["_inserted"] == 2
     assert len(_rows(tmp_store)) == 2
+
+
+def _count_statements(store):
+    seen: list[str] = []
+    store._conn.set_trace_callback(lambda sql: seen.append(sql.split(None, 1)[0].upper()))
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_unchanged_files_cause_zero_writes_per_tick(tmp_path, tmp_store):
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_)
+    assert (await c.collect())["_inserted"] == 1
+    seen = _count_statements(tmp_store)
+    changes_before = tmp_store._conn.total_changes
+    assert (await c.collect())["_inserted"] == 0
+    writes = [k for k in seen if k in ("INSERT", "UPDATE", "DELETE", "COMMIT", "BEGIN")]
+    assert writes == []
+    assert tmp_store._conn.total_changes == changes_before
+
+
+@pytest.mark.asyncio
+async def test_one_transaction_per_tick_for_many_files(tmp_path, tmp_store):
+    proj = tmp_path / PROJ_DIR
+    proj.mkdir(parents=True)
+    for i in range(6):
+        (proj / f"sess-{i}.jsonl").write_text(
+            _assistant_line(f"m{i}", "2026-10-01T10:00:00.000Z") + "\n"
+        )
+    seen = _count_statements(tmp_store)
+    c = _usage_collector(tmp_store, str(tmp_path / "*" / "*.jsonl"))
+    assert (await c.collect())["_inserted"] == 6
+    assert seen.count("COMMIT") == 1
 
 
 # Asia/Kolkata is UTC+05:30: local midnight 2026-10-02 is 2026-10-01T18:30:00Z,
@@ -1078,3 +1148,407 @@ def test_remote_kimi_day_bucket_counts_when_most_of_it_is_in_window(tmp_store, s
         {"host": "host-b", "day": d, "model": "kimi", "tokens": t, "turns": 1} for d, t in kimi_days.items()
     ])
     assert tmp_store.remote_kimi_usage_totals(since)["tokens"] == expected
+
+
+@pytest.mark.asyncio
+async def test_idle_tick_reuses_rollups_and_a_change_rebuilds_them(tmp_path, tmp_store):
+    now = datetime(2026, 10, 1, 12, 0, 30, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    first = (await c.collect())["usage"]
+    assert first["totals"]["all"]["messages"] == 1
+
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
+    again = (await c.collect())["usage"]
+    assert again == first
+    assert [q for q in seen if "usage_events" in q and "SUM" in q] == []  # no table scan on an idle tick
+
+    # a new message in the transcript changes the store: rollups rebuild
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    with path.open("a") as f:
+        f.write(_assistant_line("m2", "2026-10-01T10:05:00.000Z") + "\n")
+    seen.clear()
+    third = (await c.collect())["usage"]
+    assert third["totals"]["all"]["messages"] == 2
+    assert [q for q in seen if "usage_events" in q and "SUM" in q]
+
+    # the minute rolls over with no data change: time-relative windows rebuild
+    seen.clear()
+    c._now = lambda: now + timedelta(minutes=1)
+    await c.collect()
+    assert [q for q in seen if "usage_events" in q and "SUM" in q]
+
+
+@pytest.mark.asyncio
+async def test_ingest_reads_in_small_blocks_and_flushes_mid_file(tmp_path, tmp_store, monkeypatch):
+    import critdash.collectors.usage as usage_mod
+
+    monkeypatch.setattr(usage_mod, "_READ_BLOCK_BYTES", 64)  # each line spans several blocks
+    monkeypatch.setattr(usage_mod, "_INGEST_BATCH_ROWS", 2)  # flush inside the file
+    lines = [_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") for i in range(5)]
+    glob_ = _make_tree(tmp_path, main_lines=lines)
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    with path.open("a") as f:
+        f.write(_assistant_line("m5", "2026-10-01T10:05:00.000Z")[:40])  # no newline yet: partial line
+
+    calls = []
+    real = tmp_store.apply_ingest
+    monkeypatch.setattr(tmp_store, "apply_ingest", lambda r, o: (calls.append(len(r)), real(r, o))[1])
+    assert (await _usage_collector(tmp_store, glob_).collect())["_inserted"] == 5
+    assert len(calls) >= 3  # mid-file flushes, then the closing one
+    complete = len("\n".join(lines).encode()) + 1
+    assert tmp_store.get_offset(str(path))[1] == complete  # stops before the partial line
+
+    with path.open("a") as f:
+        f.write(_assistant_line("m5", "2026-10-01T10:05:00.000Z")[40:] + "\n")
+    assert (await _usage_collector(tmp_store, glob_).collect())["_inserted"] == 1
+    assert len(_rows(tmp_store)) == 6
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_a_mid_file_flush_resumes_without_loss_or_duplicates(
+    tmp_path, tmp_store, monkeypatch
+):
+    import critdash.collectors.usage as usage_mod
+
+    monkeypatch.setattr(usage_mod, "_READ_BLOCK_BYTES", 64)
+    monkeypatch.setattr(usage_mod, "_INGEST_BATCH_ROWS", 2)
+    lines = [_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") for i in range(6)]
+    glob_ = _make_tree(tmp_path, main_lines=lines)
+    path = str(tmp_path / PROJ_DIR / f"{PARENT}.jsonl")
+
+    real = tmp_store.apply_ingest
+    n = {"calls": 0}
+
+    def flaky(rows, offsets):
+        n["calls"] += 1
+        if n["calls"] == 2:
+            raise RuntimeError("stop")
+        return real(rows, offsets)
+
+    with monkeypatch.context() as m:
+        m.setattr(tmp_store, "apply_ingest", flaky)
+        with pytest.raises(RuntimeError):
+            await _usage_collector(tmp_store, glob_).collect()
+    stored = len(_rows(tmp_store))
+    assert 0 < stored < 6  # the first flush landed, with an offset that covers exactly those rows
+    assert tmp_store.get_offset(path)[1] > 0
+    await _usage_collector(tmp_store, glob_).collect()
+    assert len(_rows(tmp_store)) == 6
+
+
+def test_set_offset_with_unchanged_values_writes_nothing(tmp_store):
+    tmp_store.set_offset("/p", 7, 100, 1.5)
+    before = tmp_store._conn.total_changes
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
+    tmp_store.set_offset("/p", 7, 100, 1.5)
+    assert tmp_store._conn.total_changes == before
+    assert not [q for q in seen if q.split(None, 1)[0].upper() in ("BEGIN", "COMMIT", "INSERT")]
+    tmp_store._conn.set_trace_callback(None)
+    tmp_store.set_offset("/p", 7, 120, 1.5)  # a real change still lands
+    assert tmp_store.get_offset("/p") == (7, 120, 1.5)
+
+
+@pytest.mark.asyncio
+async def test_one_bad_file_does_not_drop_the_other_files_rows(tmp_path, tmp_store, monkeypatch, caplog):
+    import critdash.collectors.usage as usage_mod
+
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    proj = tmp_path / PROJ_DIR
+    good = _assistant_line("m2", "2026-10-01T10:01:00.000Z")
+    (proj / "aaa-array.jsonl").write_text(f"[]\n[1, 2]\n{good}\n")
+    unreadable = proj / "zzz-unreadable.jsonl"
+    unreadable.write_text(_assistant_line("m3", "2026-10-01T10:02:00.000Z") + "\n")
+
+    real_open = open
+
+    def flaky_open(path, *a, **k):
+        if str(path) == str(unreadable):
+            raise PermissionError("denied")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", flaky_open)
+    c = _usage_collector(tmp_store, glob_)
+    with caplog.at_level("WARNING", logger=usage_mod.logger.name):
+        assert (await c.collect())["_inserted"] == 2  # m1 and m2: non-object lines skipped
+        await c.collect()
+        await c.collect()
+    assert sorted(r["message_id"] for r in _rows(tmp_store)) == ["m1", "m2"]
+    assert [r.getMessage() for r in caplog.records if "zzz-unreadable" in r.getMessage()].__len__() == 1
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_line_skips_only_itself(tmp_path, tmp_store):
+    bad = json.dumps({"type": "assistant", "timestamp": "2026-10-01T10:01:00Z", "message": "x"})
+    lines = [
+        _assistant_line("m1", "2026-10-01T10:00:00.000Z"), bad,
+        _assistant_line("m2", "2026-10-01T10:02:00.000Z"),
+    ]
+    glob_ = _make_tree(tmp_path, main_lines=lines)
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    assert (await _usage_collector(tmp_store, glob_).collect())["_inserted"] == 2
+    assert sorted(r["message_id"] for r in _rows(tmp_store)) == ["m1", "m2"]
+    assert tmp_store.get_offset(str(path))[1] == path.stat().st_size  # offset moved past the bad line
+
+
+@pytest.mark.asyncio
+async def test_a_read_failure_after_parsed_rows_drops_only_that_files_unflushed_rows(
+    tmp_path, tmp_store, monkeypatch
+):
+    import critdash.collectors.usage as usage_mod
+
+    monkeypatch.setattr(usage_mod, "_READ_BLOCK_BYTES", 64)
+    lines = [_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") for i in range(3)]
+    glob_ = _make_tree(tmp_path, main_lines=lines)
+    proj = tmp_path / PROJ_DIR
+    bad = proj / "zzz.jsonl"
+    zlines = [_assistant_line(f"z{i}", f"2026-10-01T11:0{i}:00.000Z") for i in range(3)]
+    bad.write_text("\n".join(zlines) + "\n")
+
+    real_open = open
+
+    def flaky_open(path, mode="r", *a, **k):
+        fh = real_open(path, mode, *a, **k)
+        if str(path) == str(bad):
+            real_read = fh.read
+            calls = []
+
+            def read(n=-1):
+                calls.append(1)
+                if len(calls) > 8:  # fails after several blocks were parsed into rows
+                    raise OSError("io error")
+                return real_read(n)
+
+            fh.read = read
+        return fh
+
+    monkeypatch.setattr("builtins.open", flaky_open)
+    await _usage_collector(tmp_store, glob_).collect()
+    ids = sorted(r["message_id"] for r in _rows(tmp_store))
+    assert ids == ["m0", "m1", "m2"]  # the failing file left no partial rows
+    assert tmp_store.get_offset(str(bad)) is None
+
+
+def test_concurrent_processes_can_open_one_new_database(tmp_path):
+    """SQLite does not call the busy handler for the first switch to WAL, so
+    processes opening one fresh file at the same moment used to fail with
+    "database is locked" (13 of 40 opens). Store retries the switch."""
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    server_dir = Path(__file__).resolve().parents[1]
+    code = (
+        "import sys, time\n"
+        "from critdash.store import Store\n"
+        "while time.time() < float(sys.argv[2]): pass\n"
+        "Store(sys.argv[1])\n"
+    )
+    failures = []
+    for round_ in range(5):
+        db = tmp_path / f"r{round_}" / "x.db"
+        go = time.time() + 1.5  # every process opens at the same instant
+        procs = [
+            subprocess.Popen([sys.executable, "-c", code, str(db), str(go)], cwd=server_dir,
+                             stderr=subprocess.PIPE, text=True)
+            for _ in range(8)
+        ]
+        for p in procs:
+            _, err = p.communicate(timeout=60)
+            if p.returncode != 0:
+                failures.append(err.strip().splitlines()[-1])
+    assert failures == []
+
+
+
+@pytest.mark.asyncio
+async def test_rollups_rebuild_at_most_once_per_interval_even_when_rows_keep_landing(tmp_path, tmp_store):
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0
+    mono = {"t": 1000.0}
+    c._monotonic = lambda: mono["t"]
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1
+
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
+
+    def scans():
+        return [q for q in seen if "usage_events" in q and "SUM" in q]
+
+    for i in range(2, 5):  # a new row every 10 s tick, inside the interval
+        with path.open("a") as f:
+            f.write(_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") + "\n")
+        mono["t"] += 10
+        out = await c.collect()
+        assert out["_inserted"] == 1  # ingest still runs every tick
+        assert out["usage"]["totals"]["all"]["messages"] == 1  # last rollup is published
+    assert scans() == []
+
+    mono["t"] += 31  # 61 s since the rebuild: rebuild with every row
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 4
+    assert scans()
+
+    # a wall-clock step backwards must not freeze the rollups: only the
+    # monotonic clock times the throttle
+    with path.open("a") as f:
+        f.write(_assistant_line("m5", "2026-10-01T10:09:00.000Z") + "\n")
+    c._now = lambda: now - timedelta(hours=3)
+    mono["t"] += 61
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 5
+
+    # a local-day rollover rebuilds at once, even inside the interval
+    c._now = lambda: datetime(2026, 10, 1, 23, 59, 30, tzinfo=UTC)
+    mono["t"] += 61
+    await c.collect()
+    with path.open("a") as f:
+        f.write(_assistant_line("m9", "2026-10-02T00:00:05.000Z") + "\n")
+    c._now = lambda: datetime(2026, 10, 2, 0, 0, 10, tzinfo=UTC)
+    mono["t"] += 10
+    seen.clear()
+    await c.collect()
+    assert scans()
+
+
+@pytest.mark.asyncio
+async def test_session_map_rebuilds_every_tick_while_rollups_are_throttled(tmp_path, tmp_store):
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    ctx = _ctx(tmp_path)
+    c = _usage_collector(tmp_store, glob_, ctx=ctx, now=now)
+    c.rollup_interval_s = 60.0
+    c._monotonic = lambda: 1000.0
+    await c.collect()
+    assert ctx.usage_by_session[PARENT]["msg_count_today"] == 1
+
+    with path.open("a") as f:
+        f.write(_assistant_line("m2", "2026-10-01T11:00:00.000Z") + "\n")
+    out = await c.collect()  # same instant: the heavy rollups are throttled
+    assert out["usage"]["totals"]["all"]["messages"] == 1
+    card = ctx.usage_by_session[PARENT]
+    assert card["msg_count_today"] == 2
+    assert card["last_activity"] == "2026-10-01T11:00:00.000Z"
+
+
+@pytest.mark.asyncio
+async def test_a_session_idle_for_days_keeps_last_activity_and_model(tmp_path, tmp_store):
+    now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[
+        _assistant_line("old", "2026-10-07T10:00:00.000Z", session="old-session"),  # 3 days idle
+        _assistant_line("new", "2026-10-10T11:00:00.000Z"),
+    ])
+    ctx = _ctx(tmp_path)
+    c = _usage_collector(tmp_store, glob_, ctx=ctx, now=now)
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
+    await c.collect()
+    old = ctx.usage_by_session["old-session"]
+    assert old["last_activity"] == "2026-10-07T10:00:00.000Z"
+    assert old["last_model"] == "claude-opus-5"
+    assert old["tokens_today"]["total"] == 0 and old["msg_count_today"] == 0
+    assert old["cost_today_usd"] == 0.0 and old["subagents_active"] == 0
+    assert ctx.usage_by_session[PARENT]["msg_count_today"] == 1  # the bounded result still wins
+
+    # the unbounded last-activity scan runs only in the throttled rebuild
+    seen.clear()
+    await c.collect()
+    await c.collect()
+    unbounded = [q for q in seen if "ROW_NUMBER" in q and "ts >=" not in q]
+    assert unbounded == []
+
+
+
+@pytest.mark.asyncio
+async def test_rows_before_resets_after_a_mid_file_flush(tmp_path, tmp_store, monkeypatch):
+    """A failure after a mid-file flush must drop ALL of that file's unflushed
+    rows, not just the ones past an index measured before the flush."""
+    import glob as glob_mod
+
+    import critdash.collectors.usage as usage_mod
+
+    monkeypatch.setattr(usage_mod, "_READ_BLOCK_BYTES", 64)
+    monkeypatch.setattr(usage_mod, "_INGEST_BATCH_ROWS", 2)
+    real_glob = glob_mod.glob
+    monkeypatch.setattr(usage_mod.glob, "glob", lambda pat: sorted(real_glob(pat)))  # file A, then B
+
+    proj = tmp_path / PROJ_DIR
+    glob_ = _make_tree(tmp_path)
+    (proj / "a.jsonl").write_text(_assistant_line("a0", "2026-10-01T10:00:00.000Z") + "\n")
+    b_lines = [_assistant_line(f"b{i}", f"2026-10-01T11:0{i}:00.000Z") + "\n" for i in range(2)]
+    bad = proj / "b.jsonl"
+    bad.write_text("".join(b_lines) + "partial-line-without-newline")
+    through_b1 = len("".join(b_lines).encode())
+
+    real_open = open
+
+    def flaky_open(path, mode="r", *a, **k):
+        fh = real_open(path, mode, *a, **k)
+        if str(path) == str(bad):
+            real_read = fh.read
+            got = [0]
+
+            def read(n=-1):
+                if got[0] >= through_b1:  # b1 is parsed; the next read fails
+                    raise OSError("io error")
+                data = real_read(n)
+                got[0] += len(data)
+                return data
+
+            fh.read = read
+        return fh
+
+    monkeypatch.setattr("builtins.open", flaky_open)
+    await _usage_collector(tmp_store, glob_).collect()
+    stored_b = sorted(r["message_id"] for r in _rows(tmp_store) if r["message_id"].startswith("b"))
+    offset_b = tmp_store.get_offset(str(bad))
+    # b0 was flushed with an offset that covers it; b1 was not, so it must be gone
+    assert stored_b == ["b0"]
+    assert offset_b is not None and offset_b[1] == len(b_lines[0].encode())
+
+
+def test_session_queries_use_the_ts_index_not_a_full_scan(tmp_store):
+    """Without INDEXED BY the planner walks the whole table through the
+    session index for these GROUP BY queries, even for a one-day range."""
+    tmp_store.insert_usage_events([_opus_row("a", 1.0)])
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
+    since = "2026-09-17T00:00:00Z"
+    tmp_store.usage_by_session(since)
+    tmp_store.usage_category_by_session(since)
+    tmp_store.usage_last_activity_by_session(since)
+    tmp_store.usage_sidechain_recent_counts(since)
+    tmp_store._conn.set_trace_callback(None)
+    queries = [q for q in seen if q.lstrip().upper().startswith("SELECT") and "usage_events" in q]
+    assert len(queries) == 4
+    for q in queries:
+        plan = " ".join(r[3] for r in tmp_store._conn.execute("EXPLAIN QUERY PLAN " + q))
+        assert "idx_usage_events_ts" in plan, plan
+
+
+@pytest.mark.asyncio
+async def test_a_wall_clock_step_back_cannot_freeze_the_rollups(tmp_path, tmp_store, monkeypatch):
+    import critdash.collectors.usage as usage_mod
+
+    mono = {"t": 5000.0}
+    # the module's own clock, so the real _monotonic() is what is under test
+    monkeypatch.setattr(usage_mod, "time", SimpleNamespace(monotonic=lambda: mono["t"]))
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0
+    await c.collect()
+
+    c._now = lambda: now - timedelta(hours=1)  # the wall clock steps back; monotonic keeps going
+    with path.open("a") as f:
+        f.write(_assistant_line("m2", "2026-10-01T10:05:00.000Z") + "\n")
+    mono["t"] += 30
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1  # inside the interval
+    mono["t"] += 31
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 2  # interval over: rebuilt

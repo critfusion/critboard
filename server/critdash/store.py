@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -390,6 +391,11 @@ CREATE TABLE IF NOT EXISTS update_check_state (
 """
 
 
+WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+_WAL_TRIES = 8
+_RECOST_CHUNK = 20000
+
+
 class Store:
     """Thread-safety note: sqlite3 connections are per-thread; this app runs
     a single asyncio event loop and collectors call the store synchronously
@@ -402,8 +408,23 @@ class Store:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        # Switching a NEW file to WAL takes a lock that SQLite does not wait
+        # for (the busy handler is not called for this pragma), so several
+        # processes opening one fresh database race. Retry the switch.
+        for attempt in range(_WAL_TRIES):
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == _WAL_TRIES - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        # Cap the WAL file on disk (it is truncated back to this size after a
+        # checkpoint) and checkpoint every ~4 MB of frames instead of never
+        # catching up behind a long reader.
+        self._conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES}")
+        self._conn.execute("PRAGMA wal_autocheckpoint=1000")
         with self._lock:
             self._conn.executescript(SCHEMA)
             self._conn.commit()
@@ -457,17 +478,73 @@ class Store:
             return None
         return row["inode"], row["offset"], row["mtime"]
 
+    def all_offsets(self) -> dict[str, tuple[int, int, float]]:
+        """Every stored (inode, offset, mtime) keyed by path, in one query."""
+        with self._lock:
+            rows = self._conn.execute("SELECT path, inode, offset, mtime FROM file_offsets").fetchall()
+        return {r["path"]: (r["inode"], r["offset"], r["mtime"]) for r in rows}
+
+    _OFFSET_UPSERT = """INSERT INTO file_offsets(path, inode, offset, mtime) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(path) DO UPDATE SET inode=excluded.inode,
+                       offset=excluded.offset, mtime=excluded.mtime
+                   WHERE inode IS NOT excluded.inode OR offset IS NOT excluded.offset
+                       OR mtime IS NOT excluded.mtime"""
+
     def set_offset(self, path: str, inode: int, offset: int, mtime: float) -> None:
         with self._lock:
-            self._conn.execute(
-                """INSERT INTO file_offsets(path, inode, offset, mtime) VALUES (?, ?, ?, ?)
-                   ON CONFLICT(path) DO UPDATE SET inode=excluded.inode,
-                       offset=excluded.offset, mtime=excluded.mtime""",
-                (path, inode, offset, mtime),
-            )
+            # A SELECT opens no transaction: an unchanged row costs no
+            # BEGIN/COMMIT at all (kimi and provider_usage call this for every
+            # file on every tick).
+            row = self._conn.execute(
+                "SELECT inode, offset, mtime FROM file_offsets WHERE path = ?", (path,)
+            ).fetchone()
+            if row is not None and tuple(row) == (inode, offset, mtime):
+                return
+            self._conn.execute(self._OFFSET_UPSERT, (path, inode, offset, mtime))
             self._conn.commit()
 
+    def set_offsets(self, offsets: Iterable[tuple[str, int, int, float]]) -> None:
+        """Move several file offsets in one transaction (unchanged rows are no-ops)."""
+        offsets = list(offsets)
+        if not offsets:
+            return
+        with self._lock:
+            self._conn.executemany(self._OFFSET_UPSERT, offsets)
+            self._conn.commit()
+
+    def apply_ingest(
+        self, rows: Iterable[dict], offsets: Iterable[tuple[str, int, int, float]]
+    ) -> int:
+        """Insert usage rows, then move the file offsets, in ONE transaction.
+        Rows land before the offsets in the same commit, so a crash re-reads a
+        file instead of skipping its rows. The lock is held for the whole
+        transaction: the connection is shared, and another caller's commit()
+        would otherwise end a BEGIN that spans several store calls."""
+        rows = [{"agent_id": None, **r, "host": r.get("host") or "localhost"} for r in rows]
+        offsets = list(offsets)
+        if not rows and not offsets:
+            return 0
+        with self._lock:
+            try:
+                inserted = 0
+                if rows:
+                    inserted = self._conn.executemany(self._USAGE_INSERT, rows).rowcount
+                self._conn.executemany(self._OFFSET_UPSERT, offsets)
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return inserted
+
     # -- usage events -------------------------------------------------------
+    _USAGE_INSERT = """INSERT OR IGNORE INTO usage_events
+                   (message_id, ts, session_id, project, project_path, model,
+                    input, output, cache_read, cache_write_5m, cache_write_1h,
+                    speed, is_sidechain, web_searches, cost_usd, host, agent_id)
+                   VALUES (:message_id, :ts, :session_id, :project, :project_path, :model,
+                           :input, :output, :cache_read, :cache_write_5m, :cache_write_1h,
+                           :speed, :is_sidechain, :web_searches, :cost_usd, :host, :agent_id)"""
+
     def insert_usage_events(self, rows: Iterable[dict]) -> int:
         # `host` defaults to 'localhost' when a caller doesn't set it, so
         # pre-existing single-host call sites (and their tests) are
@@ -477,16 +554,7 @@ class Store:
         if not rows:
             return 0
         with self._lock:
-            cur = self._conn.executemany(
-                """INSERT OR IGNORE INTO usage_events
-                   (message_id, ts, session_id, project, project_path, model,
-                    input, output, cache_read, cache_write_5m, cache_write_1h,
-                    speed, is_sidechain, web_searches, cost_usd, host, agent_id)
-                   VALUES (:message_id, :ts, :session_id, :project, :project_path, :model,
-                           :input, :output, :cache_read, :cache_write_5m, :cache_write_1h,
-                           :speed, :is_sidechain, :web_searches, :cost_usd, :host, :agent_id)""",
-                rows,
-            )
+            cur = self._conn.executemany(self._USAGE_INSERT, rows)
             self._conn.commit()
             return cur.rowcount
 
@@ -562,33 +630,74 @@ class Store:
             ).fetchall()
 
     def recost_all(self, cost_fn) -> int:
-        """Recompute and persist cost_usd for every stored row from its token
-        columns, using `cost_fn(model, input, output, cache_read,
-        cache_write_5m, cache_write_1h, speed) -> float`. Used once at
-        startup so historical rows reflect the current pricing.json rates
-        rather than whatever was in effect at ingest time. Rows ingested
-        before the `speed` column existed have speed=NULL (treated as
-        standard rate) -- their original fast-mode status, if any, was never
-        persisted and cannot be recovered without re-reading rotated jsonl
-        files, which is out of scope here."""
+        """Recompute cost_usd for every stored row from its token columns,
+        using `cost_fn(model, input, output, cache_read, cache_write_5m,
+        cache_write_1h, speed) -> float`, and write ONLY the rows whose cost
+        changed. Used once at startup so historical rows reflect the current
+        pricing.json rates rather than whatever was in effect at ingest time;
+        with unchanged pricing it writes nothing. Returns the number of rows
+        rewritten. Rows ingested before the `speed` column existed have
+        speed=NULL (treated as standard rate) -- their original fast-mode
+        status, if any, was never persisted and cannot be recovered without
+        re-reading rotated jsonl files, which is out of scope here.
+
+        Rows are read in id-ordered chunks, each fully fetched, so no cursor
+        stays open to pin a read snapshot and the table never sits in memory
+        whole."""
+        changed: list[tuple[float, int]] = []
+        last_id = 0
         with self._lock:
-            rows = self._conn.execute(
-                """SELECT id, model, input, output, cache_read, cache_write_5m,
-                          cache_write_1h, speed FROM usage_events"""
-            ).fetchall()
-            updates = [
-                (
-                    cost_fn(
+            while True:
+                rows = self._conn.execute(
+                    """SELECT id, model, input, output, cache_read, cache_write_5m,
+                              cache_write_1h, speed, cost_usd FROM usage_events
+                       WHERE id > ? ORDER BY id LIMIT ?""",
+                    (last_id, _RECOST_CHUNK),
+                ).fetchall()
+                if not rows:
+                    break
+                last_id = rows[-1]["id"]
+                for r in rows:
+                    cost = cost_fn(
                         r["model"], r["input"], r["output"], r["cache_read"],
                         r["cache_write_5m"], r["cache_write_1h"], r["speed"],
-                    ),
-                    r["id"],
-                )
-                for r in rows
-            ]
-            self._conn.executemany("UPDATE usage_events SET cost_usd = ? WHERE id = ?", updates)
-            self._conn.commit()
-            return len(updates)
+                    )
+                    if cost != r["cost_usd"]:
+                        changed.append((cost, r["id"]))
+            if changed:
+                self._conn.executemany("UPDATE usage_events SET cost_usd = ? WHERE id = ?", changed)
+                self._conn.commit()
+            return len(changed)
+
+    def checkpoint(self) -> tuple[int, int, int]:
+        """Fold the WAL into the database file and truncate it to zero bytes.
+        Returns SQLite's (busy, wal_frames, checkpointed_frames); busy=1 means
+        a reader blocked it and the WAL was left as is."""
+        with self._lock:
+            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()[0]
+        return row[0], row[1], row[2]
+
+    def change_count(self) -> int:
+        """Rows this connection has changed since it opened: a cheap "did any
+        write land" token for callers that cache a rollup."""
+        with self._lock:
+            return self._conn.total_changes
+
+    def usage_category_by_session(self, since_iso: str) -> list[sqlite3.Row]:
+        """Per-session token sums by category since `since_iso`, with the
+        two cache-write buckets folded into `cache_write`."""
+        with self._lock:
+            return self._conn.execute(
+                """SELECT session_id,
+                        COALESCE(SUM(input),0) AS input,
+                        COALESCE(SUM(output),0) AS output,
+                        COALESCE(SUM(cache_read),0) AS cache_read,
+                        COALESCE(SUM(cache_write_5m + cache_write_1h),0) AS cache_write
+                    FROM usage_events INDEXED BY idx_usage_events_ts
+                    WHERE ts >= ? AND session_id IS NOT NULL
+                    GROUP BY session_id""",
+                (since_iso,),
+            ).fetchall()
 
     def query_usage(self, since_iso: str | None = None, until_iso: str | None = None) -> list[sqlite3.Row]:
         clauses = []
@@ -669,6 +778,9 @@ class Store:
 
     def usage_by_session(self, since_iso: str | None = None) -> list[sqlite3.Row]:
         where = "WHERE ts >= ?" if since_iso else ""
+        # Without this hint the planner scans the whole table through the session
+        # index to avoid a sort, even when `ts >= ?` matches few rows.
+        indexed = "INDEXED BY idx_usage_events_ts" if since_iso else ""
         params = [since_iso] if since_iso else []
         with self._lock:
             return self._conn.execute(
@@ -676,7 +788,7 @@ class Store:
                         COALESCE(SUM(input+output+cache_read+cache_write_5m+cache_write_1h),0) AS total,
                         COALESCE(SUM(cost_usd),0.0) AS cost_usd,
                         COUNT(*) AS messages
-                    FROM usage_events {where} GROUP BY session_id""",
+                    FROM usage_events {indexed} {where} GROUP BY session_id""",
                 params,
             ).fetchall()
 
@@ -872,14 +984,20 @@ class Store:
                 "SELECT host, model, MIN(day) AS first_ts FROM remote_kimi_usage_buckets GROUP BY host, model"
             ).fetchall()
 
-    def usage_last_activity_by_session(self) -> list[sqlite3.Row]:
+    def usage_last_activity_by_session(self, since_iso: str | None = None) -> list[sqlite3.Row]:
+        """Newest main-session row per session. `since_iso` bounds the scan to
+        the ts index range, so a session idle since before it is absent."""
+        where = "AND ts >= ?" if since_iso else ""
+        indexed = "INDEXED BY idx_usage_events_ts" if since_iso else ""
+        params = (since_iso,) if since_iso else ()
         with self._lock:
             return self._conn.execute(
-                """SELECT session_id, model, ts FROM (
+                f"""SELECT session_id, model, ts FROM (
                        SELECT session_id, model, ts,
                               ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ts DESC) AS rn
-                       FROM usage_events WHERE session_id IS NOT NULL AND is_sidechain = 0
-                   ) WHERE rn = 1"""
+                       FROM usage_events {indexed} WHERE session_id IS NOT NULL AND is_sidechain = 0 {where}
+                   ) WHERE rn = 1""",  # where is a fixed fragment, never caller text
+                params,
             ).fetchall()
 
     def usage_sidechain_recent_counts(self, since_iso: str) -> list[sqlite3.Row]:
@@ -889,7 +1007,8 @@ class Store:
         counted."""
         with self._lock:
             return self._conn.execute(
-                """SELECT session_id, COUNT(DISTINCT agent_id) AS n FROM usage_events
+                """SELECT session_id, COUNT(DISTINCT agent_id) AS n
+                   FROM usage_events INDEXED BY idx_usage_events_ts
                    WHERE is_sidechain = 1 AND ts >= ? AND session_id IS NOT NULL
                      AND agent_id IS NOT NULL
                    GROUP BY session_id""",

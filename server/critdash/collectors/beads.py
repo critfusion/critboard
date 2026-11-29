@@ -166,6 +166,12 @@ async def run_bd_exec(
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        # shutdown: leave no child process behind (kill() on an exited child
+        # would raise and mask the cancel)
+        if proc.returncode is None:
+            proc.kill()
+        raise
     except TimeoutError:
         proc.kill()
         await proc.wait()
@@ -331,6 +337,12 @@ async def _run_capture(cmd: str, timeout: float = 20.0) -> tuple[int, str, str]:
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        # shutdown: leave no child process behind (kill() on an exited child
+        # would raise and mask the cancel)
+        if proc.returncode is None:
+            proc.kill()
+        raise
     except TimeoutError:
         proc.kill()
         await proc.wait()
@@ -433,6 +445,12 @@ async def _run(cmd: str, timeout: float = 20.0) -> str:
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        # shutdown: leave no child process behind (kill() on an exited child
+        # would raise and mask the cancel)
+        if proc.returncode is None:
+            proc.kill()
+        raise
     except TimeoutError:
         proc.kill()
         await proc.wait()

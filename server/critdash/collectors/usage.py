@@ -29,7 +29,9 @@ from __future__ import annotations
 import asyncio
 import glob
 import json
+import logging
 import os
+import time
 from datetime import UTC, datetime, timedelta
 
 from ..pricing import PRICED_PROVIDERS, compute_cost_usd, compute_provider_cost_usd
@@ -37,7 +39,13 @@ from ..store import zero_fill_hourly
 from ..tzutil import ctx_tz_name, local_day_start_utc_iso
 from . import BaseCollector
 
+logger = logging.getLogger("critdash.collectors.usage")
 _PROJECT_DIR_CACHE: dict[str, str] = {}
+_INGEST_BATCH_ROWS = 5000
+_READ_BLOCK_BYTES = 4 * 1024 * 1024
+# The ctx session map covers sessions active in this window; the cards it feeds
+# are for live sessions, and a bounded scan keeps the per-tick rebuild cheap.
+_SESSION_RECENT_H = 48
 
 
 def decode_project_dir(dirname: str) -> str:
@@ -107,7 +115,7 @@ def parse_jsonl_bytes(data: bytes) -> list[dict]:
 
 
 def extract_usage_row(doc: dict, project: str, project_path: str, pricing: dict) -> dict | None:
-    if doc.get("type") != "assistant":
+    if not isinstance(doc, dict) or doc.get("type") != "assistant":
         return None
     message = doc.get("message") or {}
     model = message.get("model")
@@ -356,7 +364,7 @@ class UsageCollector(BaseCollector):
 
     def __init__(self, ctx=None, projects_glob: str = "~/.claude/projects/*/*.jsonl", store=None,
                  pricing: dict | None = None, host: str = "localhost",
-                 subagents_glob: str | None = "auto"):
+                 subagents_glob: str | None = "auto", rollup_interval_s: float = 0.0):
         super().__init__(ctx)
         self.projects_glob = projects_glob
         if subagents_glob == "auto":
@@ -365,6 +373,16 @@ class UsageCollector(BaseCollector):
         self.store = store
         self._pricing = pricing or {}
         self.host = host
+        # (store change count, local-day start, minute) -> rollups. A rollup
+        # scans the whole usage table, so an idle tick reuses the last one:
+        # it is rebuilt when any row changed, the local day rolled over, or
+        # the minute changed (the 1h/5m/24h windows are relative to now).
+        self.rollup_interval_s = rollup_interval_s
+        self._rollup_at = float("-inf")
+        self._last_activity_all: dict[str, tuple[str, str]] = {}  # sid -> (ts, model), all time
+        self._bad_paths: set[str] = set()  # paths already logged as unreadable
+        self._rollup_key: tuple | None = None
+        self._rollup_cache: dict | None = None
 
     def _current_pricing(self) -> dict:
         if self.ctx is not None and self.ctx.pricing:
@@ -392,18 +410,50 @@ class UsageCollector(BaseCollector):
 
         return {"usage": usage_data, "_inserted": inserted}
 
+    def _monotonic(self) -> float:
+        return time.monotonic()
+
     def _rollup_and_update_ctx(self) -> dict:
-        usage_data = self._compute_rollups()
+        if self.store is None:
+            return self._compute_rollups()
+        now = self._now()
+        day = local_day_start_utc_iso(now, self._tz_name())
+        key = (self.store.change_count(), day, now.strftime("%Y%m%d%H%M"))
+        rebuild = True
+        if self._rollup_cache is not None:
+            if key == self._rollup_key:
+                rebuild = False
+            else:
+                # Something changed. On a live fleet new rows land every tick,
+                # so rebuild the full-table rollups at most once per
+                # rollup_interval_s (monotonic: a clock step must not freeze
+                # them) and publish the last result between rebuilds, except
+                # when the local day rolled over.
+                fresh = self._monotonic() - self._rollup_at < self.rollup_interval_s
+                rebuild = not (fresh and day == self._rollup_key[1])
+        if rebuild:
+            # unbounded scan, so only here: last activity of every session ever seen
+            self._last_activity_all = {
+                r["session_id"]: (r["ts"], r["model"])
+                for r in self.store.usage_last_activity_by_session()
+            }
+            self._rollup_cache = self._compute_rollups()
+            self._rollup_key, self._rollup_at = key, self._monotonic()
+        # The session map feeds the agent cards: rebuild it every tick.
         self._update_ctx_session_map()
-        return usage_data
+        return self._rollup_cache
 
     def _ingest(self) -> int:
         files = glob.glob(os.path.expanduser(self.projects_glob))
         if self.subagents_glob:
             files += glob.glob(os.path.expanduser(self.subagents_glob))
         pricing = self._current_pricing()
+        if not self.store:
+            return 0
 
+        stored = self.store.all_offsets()
         new_rows: list[dict] = []
+        new_offsets: list[tuple[str, int, int, float]] = []
         inserted = 0
         for path in files:
             try:
@@ -412,58 +462,87 @@ class UsageCollector(BaseCollector):
                 continue
             inode = st.st_ino
             size = st.st_size
-            prev = self.store.get_offset(path) if self.store else None
+            prev = stored.get(path)
             offset = 0
             if prev is not None:
-                prev_inode, prev_offset, _prev_mtime = prev
+                prev_inode, prev_offset, prev_mtime = prev
                 if prev_inode == inode and prev_offset <= size:
+                    if prev_offset == size and prev_mtime == st.st_mtime:
+                        continue  # unchanged since the last tick: no read, no write
                     offset = prev_offset
                 # else: file replaced/rotated/truncated -> full re-read from 0
 
             if offset >= size:
-                if self.store:
-                    self.store.set_offset(path, inode, size, st.st_mtime)
+                new_offsets.append((path, inode, size, st.st_mtime))
                 continue
 
-            subagent = _is_subagent_path(path)
-            # <project>/<session-id>/subagents/<file> vs <project>/<file>
-            project_dir = os.path.dirname(os.path.dirname(path)) if subagent else os.path.dirname(path)
-            dirname = os.path.basename(os.path.dirname(project_dir) if subagent else project_dir)
-            project, project_path = project_name_from_dir(dirname)
-            file_agent_id = None
-            if subagent:
-                stem = os.path.basename(path)[: -len(".jsonl")]
-                file_agent_id = stem[len("agent-"):] if stem.startswith("agent-") else stem
+            rows_before = len(new_rows)
+            flushing = False
+            try:
+                subagent = _is_subagent_path(path)
+                # <project>/<session-id>/subagents/<file> vs <project>/<file>
+                project_dir = os.path.dirname(os.path.dirname(path)) if subagent else os.path.dirname(path)
+                dirname = os.path.basename(os.path.dirname(project_dir) if subagent else project_dir)
+                project, project_path = project_name_from_dir(dirname)
+                file_agent_id = None
+                if subagent:
+                    stem = os.path.basename(path)[: -len(".jsonl")]
+                    file_agent_id = stem[len("agent-"):] if stem.startswith("agent-") else stem
 
-            with open(path, "rb") as f:
-                f.seek(offset)
-                chunk = f.read()
-
-            # only advance the offset past the last complete line
-            last_nl = chunk.rfind(b"\n")
-            if last_nl == -1:
-                if self.store:
-                    self.store.set_offset(path, inode, offset, st.st_mtime)
+                # Bounded reads: the first backfill meets transcripts of hundreds
+                # of MB, and parsing one whole file into dicts at once peaked
+                # at gigabytes. The offset only ever advances past a complete
+                # line, and a flush commits the rows with the offset they cover.
+                consumed = offset
+                carry = b""
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    while block := f.read(_READ_BLOCK_BYTES):
+                        data = carry + block
+                        last_nl = data.rfind(b"\n")
+                        if last_nl == -1:
+                            carry = data
+                            continue
+                        usable, carry = data[: last_nl + 1], data[last_nl + 1:]
+                        consumed += len(usable)
+                        for doc in parse_jsonl_bytes(usable):
+                            try:
+                                row = extract_usage_row(doc, project, project_path, pricing)
+                            except Exception as exc:  # a malformed line skips only itself
+                                if path not in self._bad_paths:
+                                    self._bad_paths.add(path)
+                                    logger.warning(
+                                        "usage: skipping a malformed line in %s: %s: %s",
+                                        path, type(exc).__name__, exc,
+                                    )
+                                continue
+                            if row is not None:
+                                row["host"] = self.host
+                                if subagent:
+                                    row["is_sidechain"] = 1
+                                    row["agent_id"] = row["agent_id"] or file_agent_id
+                                new_rows.append(row)
+                        # One transaction per batch, not per file: rows land before
+                        # their offsets in the same commit, so a stop mid-backfill
+                        # re-reads the file instead of skipping its rows.
+                        if len(new_rows) >= _INGEST_BATCH_ROWS:
+                            new_offsets.append((path, inode, consumed, st.st_mtime))
+                            flushing = True
+                            inserted += self.store.apply_ingest(new_rows, new_offsets)
+                            flushing = False
+                            new_rows, new_offsets = [], []
+                            rows_before = 0
+                new_offsets.append((path, inode, consumed, st.st_mtime))
+            except Exception as exc:  # one bad file must not drop the other files' rows
+                if flushing:
+                    raise  # a store failure is not this file's fault
+                del new_rows[rows_before:]  # unflushed rows of this file; the offset did not move
+                if path not in self._bad_paths:
+                    self._bad_paths.add(path)
+                    logger.warning("usage: skipping %s: %s: %s", path, type(exc).__name__, exc)
                 continue
-            usable = chunk[: last_nl + 1]
-            new_offset = offset + len(usable)
 
-            for doc in parse_jsonl_bytes(usable):
-                row = extract_usage_row(doc, project, project_path, pricing)
-                if row is not None:
-                    row["host"] = self.host
-                    if subagent:
-                        row["is_sidechain"] = 1
-                        row["agent_id"] = row["agent_id"] or file_agent_id
-                    new_rows.append(row)
-
-            # rows land before the offset moves, so a stop mid-backfill
-            # re-reads this file instead of skipping its rows
-            if self.store:
-                inserted += self.store.insert_usage_events(new_rows)
-                self.store.set_offset(path, inode, new_offset, st.st_mtime)
-            new_rows = []
-
+        inserted += self.store.apply_ingest(new_rows, new_offsets)
         return inserted
 
     def _windows(self) -> dict[str, str | None]:
@@ -675,20 +754,13 @@ class UsageCollector(BaseCollector):
                 continue
             today_by_session[sid] = row
 
-        session_category_rows = self.store.query_usage(since_iso=today_start)
-        category_by_session: dict[str, dict] = {}
-        for r in session_category_rows:
-            sid = r["session_id"]
-            if not sid:
-                continue
-            default_agg = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-            agg = category_by_session.setdefault(sid, default_agg)
-            agg["input"] += r["input"]
-            agg["output"] += r["output"]
-            agg["cache_read"] += r["cache_read"]
-            agg["cache_write"] += r["cache_write_5m"] + r["cache_write_1h"]
+        category_by_session = {
+            r["session_id"]: {k: r[k] for k in ("input", "output", "cache_read", "cache_write")}
+            for r in self.store.usage_category_by_session(today_start)
+        }
 
-        last_activity_rows = self.store.usage_last_activity_by_session()
+        since_recent = (now - timedelta(hours=_SESSION_RECENT_H)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        last_activity_rows = self.store.usage_last_activity_by_session(since_recent)
         sidechain_rows = self.store.usage_sidechain_recent_counts(since_5m)
         sidechain_by_session = {r["session_id"]: r["n"] for r in sidechain_rows}
 
@@ -705,5 +777,18 @@ class UsageCollector(BaseCollector):
                 "msg_count_today": total_today["messages"] if total_today else 0,
                 "subagents_active": sidechain_by_session.get(sid, 0),
             }
+        # Sessions idle past the recent window keep their last activity and
+        # model (a herdr card for a long-idle session still shows them) with
+        # zero today-fields. The bounded result above always wins.
+        for sid, (ts, model) in self._last_activity_all.items():
+            if sid not in session_map:
+                session_map[sid] = {
+                    "last_activity": ts,
+                    "last_model": model,
+                    "tokens_today": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "total": 0},
+                    "cost_today_usd": 0.0,
+                    "msg_count_today": 0,
+                    "subagents_active": 0,
+                }
         session_map.update(_provider_session_map(self.store, self._current_pricing(), today_start, self.host))
         self.ctx.usage_by_session = session_map
