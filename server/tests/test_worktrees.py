@@ -293,6 +293,21 @@ async def test_new_commit_is_picked_up_on_the_next_tick(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_moved_branch_ref_is_picked_up_without_an_index_change(tmp_path, monkeypatch):
+    c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=5, refresh_s=3000.0)
+    await _tick(c, ran)
+    victim = repos[-1]
+    sha = subprocess.run(
+        ["git", "-C", str(victim), "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "ref only"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    _git(victim, "update-ref", "refs/heads/main", sha)  # HEAD file and index untouched
+    wts, second = await _tick(c, ran)
+    assert str(victim) in second
+    assert wts[str(victim)]["last_commit_msg"] == "ref only"
+
+
+@pytest.mark.asyncio
 async def test_staging_a_file_is_picked_up_on_the_next_tick(tmp_path, monkeypatch):
     c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=5, refresh_s=3000.0)
     await _tick(c, ran)
