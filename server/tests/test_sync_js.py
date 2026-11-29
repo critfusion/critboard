@@ -14,7 +14,7 @@ WEB = Path(__file__).resolve().parent.parent.parent / "web"
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed on this host")
-@pytest.mark.parametrize("name", ["sync.test.mjs", "stream.test.mjs"])
+@pytest.mark.parametrize("name", ["sync.test.mjs", "stream.test.mjs", "delta.test.mjs"])
 def test_node_test_passes(name):
     result = subprocess.run(
         ["node", str(WEB / "js" / name)],

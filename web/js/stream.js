@@ -4,7 +4,8 @@
 //
 // deps: streamUrl, snapshotUrl, EventSource, fetch, setTimeout, clearTimeout,
 // setInterval, clearInterval, now(), hidden(), hasData(),
-// applyFull(body), applyPatch(msg), onMatch(), onVersion(v), redrawBeads(),
+// applyFull(body), applyDeltas(deltas) (false when they do not fit), applyPatch(msg),
+// listDigests(paths), onMatch(), onVersion(v), redrawBeads(),
 // setConn(status), onError(err)
 
 import { createSync } from "./sync.js";
@@ -28,10 +29,23 @@ export function createStream(d) {
   let lastEvent = 0;
   let watchdog = null;
 
+  // AbortSignal.timeout is missing before Safari 16.
+  function timeoutSignal(ms) {
+    if (typeof AbortSignal.timeout === "function") return { signal: AbortSignal.timeout(ms), done() {} };
+    const ac = new AbortController();
+    const t = d.setTimeout(() => ac.abort(), ms);
+    return { signal: ac.signal, done: () => d.clearTimeout(t) };
+  }
+
   async function fetchSnapshot() {
-    const res = await d.fetch(d.snapshotUrl, { cache: "no-store", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (!res.ok) throw new Error(`${d.snapshotUrl} -> HTTP ${res.status}`);
-    return res.json();
+    const { signal, done } = timeoutSignal(FETCH_TIMEOUT_MS);
+    try {
+      const res = await d.fetch(d.snapshotUrl, { cache: "no-store", signal });
+      if (!res.ok) throw new Error(`${d.snapshotUrl} -> HTTP ${res.status}`);
+      return await res.json();
+    } finally {
+      done();
+    }
   }
 
   // Throws on failure. Used for the first load, a reconnect and the R key.
@@ -74,11 +88,26 @@ export function createStream(d) {
       resnapshot();
       return;
     }
+    // Deltas first, all or nothing. One that does not fit what we hold (no
+    // base list, an unknown id) changes nothing: fetch a snapshot instead.
+    if (msg.deltas && d.applyDeltas(msg.deltas) === false) {
+      sync.diverged();
+      resnapshot();
+      return;
+    }
     d.applyPatch(msg);
   }
 
+  // Do the big lists we hold hash to the digests the server sent?
+  function listsMatch(lists) {
+    const paths = Object.keys(lists || {});
+    if (paths.length === 0 || !d.listDigests) return true;
+    const mine = d.listDigests(paths);
+    return paths.every((p) => mine[p] === lists[p]);
+  }
+
   function handleResync(msg) {
-    const action = sync.resync(msg);
+    const action = sync.resync(msg, listsMatch(msg.lists));
     if (action === "fetch") resnapshot();
     else if (action === "match") d.onMatch();
   }
@@ -116,7 +145,14 @@ export function createStream(d) {
   }
 
   function connect() {
-    es = new d.EventSource(d.streamUrl);
+    try {
+      es = new d.EventSource(d.streamUrl);
+    } catch (e) {
+      es = null;
+      if (d.onError) d.onError(e);
+      lost();
+      return;
+    }
     lastEvent = d.now();
     const on = (type, fn) =>
       es.addEventListener(type, (ev) => {
@@ -127,12 +163,12 @@ export function createStream(d) {
           if (d.onError) d.onError(e);
         }
       });
-    on("open", () => {
+    on("open", () => d.setConn("live"));
+    on("snapshot", (body) => {
+      // The first frame, not "open", proves the server answers: a stream that
+      // opens and then fails must keep backing off.
       backoffMs = 1000;
       attempt = 0;
-      d.setConn("live");
-    });
-    on("snapshot", (body) => {
       generation += 1;
       d.applyFull(body);
       sync.snapshot(body); // patches held for the old connection are dropped, not replayed

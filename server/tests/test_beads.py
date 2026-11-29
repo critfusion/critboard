@@ -909,3 +909,39 @@ def test_fixture_beads_carry_created_at_and_no_age_s():
         for item in json.loads((fx / name).read_text())["beads"]["items"]:
             assert "age_s" not in item
             assert item["created_at"]
+
+
+def test_fixture_beads_are_not_updated_or_closed_before_they_were_created():
+    import json
+    from pathlib import Path
+
+    fx = Path(__file__).resolve().parents[2] / "web" / "fixtures"
+    for name in ("snapshot.json", "snapshot-degraded.json", "snapshot-beads-inactive.json"):
+        for item in json.loads((fx / name).read_text())["beads"]["items"]:
+            for key in ("updated_at", "closed_at"):
+                if item.get(key):
+                    assert item[key] >= item["created_at"], (name, item["id"], key)
+
+
+def test_bead_items_hold_only_types_both_ends_canonicalize(fixtures_dir):
+    """state._canon and web/js/delta.js canonical() agree for str, int below
+    2**53, bool, null, list and dict with ASCII keys. A float or a non-BMP key
+    would make the list digest differ between Python and JS."""
+
+    def check(v, where):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                assert isinstance(k, str) and k.isascii(), (where, k)
+                check(x, f"{where}.{k}")
+        elif isinstance(v, list):
+            for n, x in enumerate(v):
+                check(x, f"{where}[{n}]")
+        elif isinstance(v, bool) or v is None or isinstance(v, str):
+            pass
+        else:
+            assert isinstance(v, int) and abs(v) < 2**53, (where, v)
+
+    items_raw = load_fixture(fixtures_dir, "bd_list.json")
+    blocked_by, blocks = build_dependency_maps(items_raw)
+    for raw in items_raw:
+        check(transform_item(raw, blocked_by, blocks), raw.get("id"))

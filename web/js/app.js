@@ -5,6 +5,7 @@ import { setupSettingsGear } from "./settings.js";
 import { isUpdateBannerActive } from "./banner_priority.js";
 import { setupViews } from "./views.js";
 import { createStream } from "./stream.js";
+import { applyDeltas, digestsFor } from "./delta.js";
 
 // ---------------- data source resolution ----------------
 // Three ways to run against a fixture instead of the live API (documented
@@ -687,9 +688,10 @@ function applyFull(data) {
 }
 
 function applyPatch(msg) {
-  const touchedRoots = new Set();
+  if (!state.data) state.data = {};
+  // msg.deltas were already applied by the stream (see applyDeltas below).
+  const touchedRoots = new Set(Object.keys(msg.deltas || {}).map((p) => p.split(".")[0]));
   for (const [path, value] of Object.entries(msg.paths || {})) {
-    if (!state.data) state.data = {};
     setPath(state.data, path, value);
     touchedRoots.add(path.split(".")[0]);
   }
@@ -714,7 +716,9 @@ const stream = createStream({
   hidden: () => document.hidden,
   hasData: () => !!state.data,
   applyFull,
+  applyDeltas: (deltas) => applyDeltas((state.data ||= {}), deltas),
   applyPatch,
+  listDigests: (paths) => digestsFor(state.data, paths),
   // A resync that matches: keep the data, redraw (widgets retry failed
   // fetches on this render).
   onMatch() {

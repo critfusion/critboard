@@ -232,9 +232,14 @@ Notes on real shapes observed on this host:
 - `event: patch`   — `{"paths": {"agents": [...], "usage.burn": {...}}, "seq": 12}` — a shallow
   map of dotted top-level keys to their new value. Client merges by replacing at that path.
   `seq` counts patches. A client that sees a gap fetches `GET /api/snapshot`.
-- `event: resync`  — `{"seq": 12, "aux": "1a2b3c4d"}` every 60s. `aux` hashes the settings block and
-  the version. A client whose `seq` and `aux` match keeps its state and re-renders; any other client
-  fetches `GET /api/snapshot`.
+  A patch may also carry `"deltas": {"beads.items": {"upsert": [items], "remove": [ids],
+  "order": [ids]}}` for a big id-keyed list: replace or append each upserted item by `id`, drop
+  the removed ids, and reorder only when `order` is present. A delta that does not fit the list
+  the client holds (no list, an unknown removed id) must not be applied: fetch `GET /api/snapshot`.
+- `event: resync`  — `{"seq": 12, "aux": "1a2b3c4d", "lists": {"beads.items": "5e6f7a8b"}}` every 60s.
+  `aux` hashes the settings block and the version. `lists` holds a CRC32 of each delta list (items as
+  compact JSON with sorted keys, joined by newlines). A client whose `seq`, `aux` and list digests match
+  keeps its state and re-renders; any other client fetches `GET /api/snapshot`.
 - `event: ping`    — `{}` every 15s so proxies keep the connection open.
 
 ### Other endpoints

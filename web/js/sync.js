@@ -36,10 +36,20 @@ export function createSync() {
       held = [msg];
       return "fetch";
     },
-    // "match" | "hold" | "fetch"
-    resync(msg) {
+    // The patch just counted did not fit the data (a delta with no base): the
+    // caller fetches a snapshot. Later patches are held until it arrives. The
+    // counter is invalidated too, so if that fetch is blocked, the next patch
+    // or resync fetches again instead of trusting a seq that includes it.
+    diverged() {
+      fetching = true;
+      held = [];
+      seq = -1;
+    },
+    // "match" | "hold" | "fetch". `listsOk` is false when the lists the
+    // client holds do not hash to the digests in the event.
+    resync(msg, listsOk = true) {
       if (fetching) return "hold";
-      if (seq !== null && msg.seq === seq && msg.aux === aux) return "match";
+      if (seq !== null && msg.seq === seq && msg.aux === aux && listsOk) return "match";
       fetching = true;
       held = [];
       return "fetch";
