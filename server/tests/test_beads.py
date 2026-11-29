@@ -898,3 +898,14 @@ async def test_closed_today_counts_from_local_midnight(tmp_path, monkeypatch):
     collector = BeadsCollector(ctx=ctx, bd_bin=sys.executable, beads_env=str(env_path))
     result = await collector.collect()
     assert result["beads"]["stats"]["closed_today"] == 1
+
+
+def test_fixture_beads_carry_created_at_and_no_age_s():
+    import json
+    from pathlib import Path
+
+    fx = Path(__file__).resolve().parents[2] / "web" / "fixtures"
+    for name in ("snapshot.json", "snapshot-degraded.json", "snapshot-beads-inactive.json"):
+        for item in json.loads((fx / name).read_text())["beads"]["items"]:
+            assert "age_s" not in item
+            assert item["created_at"]

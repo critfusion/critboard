@@ -76,10 +76,9 @@
           "dashboard",
           "needs-frontend"
         ],
-        "created_at": "2026-09-10T09:00:00Z",
+        "created_at": "2026-11-20T08:00:00Z",
         "updated_at": "2026-09-18T03:00:00Z",
         "closed_at": null,
-        "age_s": 705600,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -97,10 +96,9 @@
           "dashboard",
           "needs-backend"
         ],
-        "created_at": "2026-09-11T01:00:00Z",
+        "created_at": "2026-11-21T00:00:00Z",
         "updated_at": "2026-09-17T10:00:00Z",
         "closed_at": null,
-        "age_s": 648000,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -117,10 +115,9 @@
         "labels": [
           "demo-game"
         ],
-        "created_at": "2026-09-14T20:00:00Z",
+        "created_at": "2026-11-24T19:00:00Z",
         "updated_at": "2026-09-17T20:00:00Z",
         "closed_at": null,
-        "age_s": 320400,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -138,10 +135,9 @@
           "demo-game",
           "needs-codex"
         ],
-        "created_at": "2026-09-16T20:00:00Z",
+        "created_at": "2026-11-26T19:00:00Z",
         "updated_at": "2026-09-18T00:00:00Z",
         "closed_at": null,
-        "age_s": 147600,
         "blocked_by": [],
         "blocks": [],
         "parent": "demo-fleet-78jr",
@@ -158,10 +154,9 @@
         "labels": [
           "content"
         ],
-        "created_at": "2026-09-10T08:00:00Z",
+        "created_at": "2026-11-20T07:00:00Z",
         "updated_at": "2026-09-17T16:00:00Z",
         "closed_at": null,
-        "age_s": 709200,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -178,10 +173,9 @@
         "labels": [
           "migration"
         ],
-        "created_at": "2026-09-17T09:00:00Z",
+        "created_at": "2026-11-27T08:00:00Z",
         "updated_at": "2026-09-18T11:00:00Z",
         "closed_at": null,
-        "age_s": 100800,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -198,10 +192,9 @@
         "labels": [
           "infra"
         ],
-        "created_at": "2026-09-14T10:00:00Z",
+        "created_at": "2026-11-24T09:00:00Z",
         "updated_at": "2026-09-18T07:00:00Z",
         "closed_at": null,
-        "age_s": 356400,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -219,10 +212,9 @@
           "testing",
           "needs-frontend"
         ],
-        "created_at": "2026-09-14T16:00:00Z",
+        "created_at": "2026-11-24T15:00:00Z",
         "updated_at": "2026-09-17T15:00:00Z",
         "closed_at": null,
-        "age_s": 334800,
         "blocked_by": [
           "demo-fleet-x2l4"
         ],
@@ -242,10 +234,9 @@
           "mobile",
           "needs-review"
         ],
-        "created_at": "2026-09-12T01:00:00Z",
+        "created_at": "2026-11-22T00:00:00Z",
         "updated_at": "2026-09-17T21:00:00Z",
         "closed_at": null,
-        "age_s": 561600,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -263,10 +254,9 @@
           "seo",
           "needs-review"
         ],
-        "created_at": "2026-09-09T21:00:00Z",
+        "created_at": "2026-11-19T20:00:00Z",
         "updated_at": "2026-09-18T11:00:00Z",
         "closed_at": null,
-        "age_s": 748800,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -283,10 +273,9 @@
         "labels": [
           "backend"
         ],
-        "created_at": "2026-09-10T17:00:00Z",
+        "created_at": "2026-11-20T16:00:00Z",
         "updated_at": "2026-09-17T08:00:00Z",
         "closed_at": null,
-        "age_s": 676800,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -303,10 +292,9 @@
         "labels": [
           "testing"
         ],
-        "created_at": "2026-09-12T18:00:00Z",
+        "created_at": "2026-11-22T17:00:00Z",
         "updated_at": "2026-09-18T06:00:00Z",
         "closed_at": null,
-        "age_s": 500400,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -323,10 +311,9 @@
         "labels": [
           "audio"
         ],
-        "created_at": "2026-09-08T15:00:00Z",
+        "created_at": "2026-11-18T14:00:00Z",
         "updated_at": "2026-09-17T13:00:00Z",
         "closed_at": null,
-        "age_s": 856800,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -343,10 +330,9 @@
         "labels": [
           "needs-codex"
         ],
-        "created_at": "2026-09-17T15:00:00Z",
+        "created_at": "2026-11-27T14:00:00Z",
         "updated_at": "2026-09-17T20:00:00Z",
         "closed_at": null,
-        "age_s": 79200,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
@@ -363,10 +349,9 @@
         "labels": [
           "content"
         ],
-        "created_at": "2026-09-15T08:00:00Z",
+        "created_at": "2026-11-25T07:00:00Z",
         "updated_at": "2026-09-16T21:00:00Z",
         "closed_at": "2026-09-18T09:00:00Z",
-        "age_s": 277200,
         "blocked_by": [],
         "blocks": [],
         "parent": null,
