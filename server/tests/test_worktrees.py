@@ -380,3 +380,77 @@ def test_stat_key_follows_a_linked_worktree_to_the_shared_refs(tmp_path):
     _git(linked, "commit", "-q", "-m", "on feat")  # moves refs/heads/feat in the MAIN gitdir
     assert stat_key(str(linked)) != before
     assert stat_key(str(tmp_path)) is None  # not a repo
+
+
+def _commit_tree(repo, msg):
+    return subprocess.run(
+        ["git", "-C", str(repo), "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", msg],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def test_stat_key_sees_a_ref_move_in_the_shared_dir_of_a_linked_worktree(tmp_path):
+    # Only the ref file in the MAIN repo's refs/ moves: no commit, no index
+    # write, no HEAD write. Resolving commondir is the only way to see it.
+    main = make_repo(tmp_path / "main")
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", "-q", "-b", "feat", str(linked))
+    before = stat_key(str(linked))
+    _git(linked, "update-ref", "refs/heads/feat", _commit_tree(linked, "ref only"))
+    assert stat_key(str(linked)) != before
+
+
+def test_stat_key_sees_packed_refs_changing_alone(tmp_path):
+    repo = make_repo(tmp_path / "r")
+    before = stat_key(str(repo))
+    _git(repo, "pack-refs", "--all", "--no-prune")  # writes packed-refs, keeps the loose ref
+    assert stat_key(str(repo)) != before
+
+
+def test_stat_key_sees_a_config_only_upstream_change(tmp_path):
+    # Neither tracking ref exists, so their stats are both "missing": only the
+    # config file (which `git branch -u` rewrites) tells the two states apart.
+    repo = make_repo(tmp_path / "r")
+    _git(repo, "config", "branch.main.remote", "origin")
+    _git(repo, "config", "branch.main.merge", "refs/heads/a")
+    before = stat_key(str(repo))
+    _git(repo, "config", "branch.main.merge", "refs/heads/b")
+    assert stat_key(str(repo)) != before
+
+
+def test_pick_runs_everything_older_than_the_bound_even_beyond_the_share(tmp_path):
+    c = WorktreesCollector(repo_roots=[], full_refresh_s=300.0)
+    c.interval_s = 60.0
+    keys = {f"/r{i}": ("k",) for i in range(10)}  # share = ceil(10 * 60 / 300) = 2
+    old = wt_mod.time.monotonic() - 1000
+    c._swept = {d: (("k",), {}, old) for d in keys}
+    assert c._pick_for_git(keys) == set(keys)
+    c._swept = {d: (("k",), {}, wt_mod.time.monotonic()) for d in keys}
+    assert len(c._pick_for_git(keys)) == 2  # fresh entries: only the share
+
+
+@pytest.mark.asyncio
+async def test_reused_worktrees_get_their_stale_days_recomputed(tmp_path, monkeypatch):
+    c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=5, refresh_s=3000.0)
+    await _tick(c, ran)
+    ten_days_ago = "2000-01-01T00:00:00Z"
+    for d, (key, result, at) in list(c._swept.items()):
+        c._swept[d] = (key, {**result, "last_commit_at": ten_days_ago}, at)
+    wts, ticked = await _tick(c, ran)
+    reused = [p for p in wts if p not in ticked]
+    assert len(reused) == 4
+    for p in reused:
+        assert wts[p]["stale_days"] > 9000  # from the cached date, not the cached number
+
+
+@pytest.mark.asyncio
+async def test_a_failed_git_status_drops_the_cache_entry(tmp_path, monkeypatch):
+    c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=3, refresh_s=3000.0)
+    await _tick(c, ran)
+    victim = repos[-1]
+    (victim / ".git" / "HEAD").write_text("garbage\n")  # key changes; git status fails
+    wts, _ = await _tick(c, ran)
+    assert str(victim) not in wts
+    assert str(victim) not in c._swept
+    wts, _ = await _tick(c, ran)  # a stale cached result must not bring it back
+    assert str(victim) not in wts

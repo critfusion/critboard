@@ -78,12 +78,14 @@ def find_git_dirs(
     return found
 
 
-def _stat_sig(path: str) -> tuple[int, int] | None:
+def _stat_sig(path: str) -> tuple[int, int, int] | None:
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    # git rewrites these files through a lock file and a rename, so the inode
+    # changes even when two writes land in the same clock tick
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
 def _read(path: str) -> str:
@@ -132,12 +134,16 @@ def _upstream_ref_path(common: str, branch: str) -> str | None:
 
 def stat_key(dir_: str) -> tuple | None:
     """What `git status` output depends on that a stat can see: HEAD, the
-    index, the ref HEAD points at, packed-refs, and the upstream ref (so
-    ahead/behind moves on a fetch or push). None when the dirs cannot be
-    resolved: the caller then always re-runs status.
+    index, the ref HEAD points at, packed-refs, the upstream ref (so
+    ahead/behind moves on a fetch or push) and the shared config (so a
+    changed upstream setting, e.g. `git branch -u`, shows). None when the
+    dirs cannot be resolved: the caller then always re-runs status.
 
-    Not visible here: edits to tracked files and new untracked files do not
-    touch the index. The collector bounds that with worktrees_full_refresh_s.
+    Known misses, all bounded by worktrees_full_refresh_s:
+    - edits to tracked files and new untracked files do not touch the index;
+    - an upstream that is a local branch (`remote = .`) is not followed;
+    - a submodule pointer that moved in the submodule's own repo;
+    - reftable repositories (no ref files to stat).
     """
     dirs = _git_dirs(dir_)
     if dirs is None:
@@ -152,7 +158,8 @@ def stat_key(dir_: str) -> tuple | None:
         if branch_ref and branch_ref.startswith("refs/heads/") else None
     )
     index, packed = os.path.join(gitdir, "index"), os.path.join(common, "packed-refs")
-    paths = [head_path, index, packed, ref_path, upstream]
+    config = os.path.join(common, "config")
+    paths = [head_path, index, packed, ref_path, upstream, config]
     return (head, *(_stat_sig(p) if p else None for p in paths))
 
 
