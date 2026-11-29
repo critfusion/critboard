@@ -1253,7 +1253,8 @@ async def test_one_bad_file_does_not_drop_the_other_files_rows(tmp_path, tmp_sto
 
     glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
     proj = tmp_path / PROJ_DIR
-    (proj / "aaa-array.jsonl").write_text("[]\n[1, 2]\n" + _assistant_line("m2", "2026-10-01T10:01:00.000Z") + "\n")
+    good = _assistant_line("m2", "2026-10-01T10:01:00.000Z")
+    (proj / "aaa-array.jsonl").write_text(f"[]\n[1, 2]\n{good}\n")
     unreadable = proj / "zzz-unreadable.jsonl"
     unreadable.write_text(_assistant_line("m3", "2026-10-01T10:02:00.000Z") + "\n")
 
@@ -1265,7 +1266,7 @@ async def test_one_bad_file_does_not_drop_the_other_files_rows(tmp_path, tmp_sto
         return real_open(path, *a, **k)
 
     monkeypatch.setattr("builtins.open", flaky_open)
-    c = _usage_collector(tmp_store, glob_.replace("*/*.jsonl", "*/*.jsonl"))
+    c = _usage_collector(tmp_store, glob_)
     with caplog.at_level("WARNING", logger=usage_mod.logger.name):
         assert (await c.collect())["_inserted"] == 2  # m1 and m2: non-object lines skipped
         await c.collect()

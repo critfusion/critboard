@@ -445,7 +445,9 @@ async def test_ingest_reads_in_small_blocks_and_stops_before_a_partial_line(tmp_
     proj = tmp_path / "p"
     proj.mkdir()
     f = proj / "s.jsonl"
-    lines = [json.dumps(_assistant_tool_use(f"u{i}", "2026-10-01T10:00:00Z", f"t{i}", "Bash")) for i in range(4)]
+    lines = [
+        json.dumps(_assistant_tool_use(f"u{i}", "2026-10-01T10:00:00Z", f"t{i}", "Bash")) for i in range(4)
+    ]
     f.write_text("\n".join(lines) + "\n" + lines[0][:20])  # trailing partial line
     c = AnalyticsCollector(store=tmp_store, host="localhost", projects_glob=str(tmp_path / "*" / "*.jsonl"))
     sizes = []
