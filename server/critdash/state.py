@@ -4,17 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import zlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
 
 def _canon(item: Any) -> str:
     """One item as compact JSON with sorted keys. web/js/delta.js builds the
-    same string, so both ends can hash a list and compare."""
-    return json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    same string, so both ends can hash a list and compare.
+
+    The two ends agree for str, int (below 2**53), bool, null, list and dict
+    with ASCII keys, which is all a bead item holds (test_bead_items_hold_only_
+    types_both_ends_canonicalize pins it). A float or a non-BMP key could
+    differ: the digest then mismatches and the client fetches a snapshot, which
+    is safe but costs bandwidth. A lone surrogate in a string is written as
+    \\udXXX, as JSON.stringify does, so it cannot break the UTF-8 encode."""
+    text = json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
 def list_digest(canon: list[str]) -> str:

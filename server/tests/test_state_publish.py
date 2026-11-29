@@ -309,3 +309,16 @@ def test_every_split_patch_gets_the_next_seq_and_the_resync_reports_it():
     snap.publish_resync()
     [data] = _patches(q)
     assert data["seq"] == 3
+
+
+def test_a_lone_surrogate_in_a_title_does_not_break_the_digest():
+    from critdash.state import _canon, list_digest
+
+    item = {"id": "a", "title": "bad \udc00 and \ud800x"}
+    assert "\\udc00" in _canon(item)  # escaped like JSON.stringify does, so it encodes
+    assert len(list_digest([_canon(item)])) == 8
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_path("beads", {"stats": {}, "lanes": {}, "items": [item]})
+    snap.publish_resync()  # must not raise
+    assert _patches(q)[-1]["lists"]["beads.items"]

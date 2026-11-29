@@ -25,6 +25,7 @@ def _items():
     items = [transform_item(i, blocked_by, blocks) for i in raw]
     items[0]["title"] = "Zażółć gęślą jaźń \U0001f41d   \"quoted\" \\ back"
     items[1]["assignee"] = None
+    items[2]["title"] = "lone surrogate \udc00 and \ud800x in a title"
     return items
 
 

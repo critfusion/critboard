@@ -75,7 +75,10 @@ def background_loops(
     async def resync_loop():
         while True:
             await asyncio.sleep(60)
-            snap.publish_resync()
+            try:
+                snap.publish_resync()
+            except Exception:  # one bad tick must not kill the loop
+                logger.exception("periodic resync failed")
 
     async def ping_loop():
         while True:
