@@ -294,3 +294,18 @@ def test_an_unchanged_duplicate_id_list_sends_nothing():
     snap.update_path("beads", dup)
     snap.update_path("beads", dup)
     assert len(_drain(q)) == 1
+
+
+def test_every_split_patch_gets_the_next_seq_and_the_resync_reports_it():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_path("beads", _beads(300))  # whole parts
+    snap.update_path("beads", _beads(300, {1: {"repo": "a"}}))  # delta
+    snap.update_path("beads", _beads(300, {1: {"repo": "b"}}))  # delta
+    msgs = _patches(q)
+    assert [m["seq"] for m in msgs] == [1, 2, 3]
+    assert "deltas" in msgs[1] and "deltas" in msgs[2]
+    assert snap.seq == 3
+    snap.publish_resync()
+    [data] = _patches(q)
+    assert data["seq"] == 3
