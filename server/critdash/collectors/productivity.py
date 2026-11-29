@@ -431,7 +431,7 @@ class ProductivityCollector(BaseCollector):
                 return hit[1]
             async with sem:
                 output = await _git_log_numstat(w["path"], self.since, self.git_timeout_s)
-            if not output:
+            if output is None:  # git failed: do not cache, retry next tick
                 self._numstat_cache.pop(w["path"], None)
                 return None
             commits = parse_log_numstat(output)

@@ -601,3 +601,26 @@ async def test_productivity_numstat_sweep_skips_repos_whose_head_did_not_move(tm
     wt["head"] = "moved00"  # HEAD moved: sweep again
     await collector.collect()
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_empty_numstat_is_cached_but_a_git_failure_is_not(tmp_path, monkeypatch):
+    import critdash.collectors.productivity as prod
+
+    outputs = iter(["", None, None])
+    calls = []
+
+    async def fake(path, since, timeout):
+        calls.append(path)
+        return next(outputs)
+
+    monkeypatch.setattr(prod, "_git_log_numstat", fake)
+    ctx = _FakeCtx([{"path": str(tmp_path), "repo": "idle", "host": "localhost", "head": "abc1234"}])
+    c = ProductivityCollector(ctx=ctx, store=None, host="localhost")
+    await c.collect()
+    await c.collect()
+    assert len(calls) == 1  # an idle repo's empty log is cached by HEAD
+    ctx.latest_worktrees[0]["head"] = "def5678"
+    await c.collect()  # HEAD moved: sweep; git fails (None)
+    await c.collect()  # failure was not cached: sweep again
+    assert len(calls) == 3
