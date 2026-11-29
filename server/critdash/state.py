@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -105,6 +106,11 @@ class SnapshotStore:
         self._subscribers: set[asyncio.Queue] = set()
         self._settings_provider: Callable[[], dict] | None = None
         self.closed = False
+        # path -> hash of the JSON last published for it. A collector tick
+        # that produced identical content sends no patch (clients already
+        # hold that value). Hashing the JSON, not comparing objects, so a
+        # collector that mutates and re-returns one dict is still seen.
+        self._published: dict[str, int] = {}
 
     def close(self) -> None:
         """Server is shutting down: wake every SSE stream so it ends. An open
@@ -142,6 +148,18 @@ class SnapshotStore:
         for q in dead:
             self._subscribers.discard(q)
 
+    def _publish_patch(self, path: str, value: Any) -> None:
+        digest = hash(json.dumps(value))
+        if self._published.get(path) == digest:
+            return
+        # a patch to "a" or "a.b" makes every other remembered hash under
+        # root "a" untrustworthy: the client's copy no longer matches it
+        root = path.split(".")[0]
+        for other in [k for k in self._published if k.split(".")[0] == root]:
+            del self._published[other]
+        self._published[path] = digest
+        self._publish("patch", {"paths": {path: value}})
+
     def touch(self) -> None:
         self.snapshot["generated_at"] = now_iso()
         self.snapshot["uptime_s"] = int(time.monotonic() - self.start_time)
@@ -152,7 +170,7 @@ class SnapshotStore:
         self.snapshot[key] = value
         self.touch()
         if publish:
-            self._publish("patch", {"paths": {key: value}})
+            self._publish_patch(key, value)
 
     def update_nested(self, top_key: str, sub_key: str, value: Any, publish: bool = True) -> None:
         """Replace snapshot[top_key][sub_key] (e.g. usage.burn) and emit a
@@ -160,7 +178,7 @@ class SnapshotStore:
         self.snapshot.setdefault(top_key, {})[sub_key] = value
         self.touch()
         if publish:
-            self._publish("patch", {"paths": {f"{top_key}.{sub_key}": value}})
+            self._publish_patch(f"{top_key}.{sub_key}", value)
 
     def set_version(self, value: Any, publish: bool = True) -> None:
         """Like update_path but emits a dedicated `event: version` SSE frame
@@ -174,7 +192,7 @@ class SnapshotStore:
     def update_sources(self, sources: dict) -> None:
         self.snapshot["sources"] = sources
         self.touch()
-        self._publish("patch", {"paths": {"sources": sources}})
+        self._publish_patch("sources", sources)
 
     def full_snapshot(self) -> dict:
         self.touch()
