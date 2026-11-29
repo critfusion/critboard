@@ -1273,3 +1273,54 @@ async def test_one_bad_file_does_not_drop_the_other_files_rows(tmp_path, tmp_sto
         await c.collect()
     assert sorted(r["message_id"] for r in _rows(tmp_store)) == ["m1", "m2"]
     assert [r.getMessage() for r in caplog.records if "zzz-unreadable" in r.getMessage()].__len__() == 1
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_line_skips_only_itself(tmp_path, tmp_store):
+    bad = json.dumps({"type": "assistant", "timestamp": "2026-10-01T10:01:00Z", "message": "x"})
+    lines = [
+        _assistant_line("m1", "2026-10-01T10:00:00.000Z"), bad,
+        _assistant_line("m2", "2026-10-01T10:02:00.000Z"),
+    ]
+    glob_ = _make_tree(tmp_path, main_lines=lines)
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    assert (await _usage_collector(tmp_store, glob_).collect())["_inserted"] == 2
+    assert sorted(r["message_id"] for r in _rows(tmp_store)) == ["m1", "m2"]
+    assert tmp_store.get_offset(str(path))[1] == path.stat().st_size  # offset moved past the bad line
+
+
+@pytest.mark.asyncio
+async def test_a_read_failure_after_parsed_rows_drops_only_that_files_unflushed_rows(
+    tmp_path, tmp_store, monkeypatch
+):
+    import critdash.collectors.usage as usage_mod
+
+    monkeypatch.setattr(usage_mod, "_READ_BLOCK_BYTES", 64)
+    lines = [_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") for i in range(3)]
+    glob_ = _make_tree(tmp_path, main_lines=lines)
+    proj = tmp_path / PROJ_DIR
+    bad = proj / "zzz.jsonl"
+    bad.write_text("\n".join(_assistant_line(f"z{i}", f"2026-10-01T11:0{i}:00.000Z") for i in range(3)) + "\n")
+
+    real_open = open
+
+    def flaky_open(path, mode="r", *a, **k):
+        fh = real_open(path, mode, *a, **k)
+        if str(path) == str(bad):
+            real_read = fh.read
+            calls = []
+
+            def read(n=-1):
+                calls.append(1)
+                if len(calls) > 8:  # fails after several blocks were parsed into rows
+                    raise OSError("io error")
+                return real_read(n)
+
+            fh.read = read
+        return fh
+
+    monkeypatch.setattr("builtins.open", flaky_open)
+    await _usage_collector(tmp_store, glob_).collect()
+    ids = sorted(r["message_id"] for r in _rows(tmp_store))
+    assert ids == ["m0", "m1", "m2"]  # the failing file left no partial rows
+    assert tmp_store.get_offset(str(bad)) is None

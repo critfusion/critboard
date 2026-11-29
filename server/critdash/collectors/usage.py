@@ -482,7 +482,16 @@ class UsageCollector(BaseCollector):
                         usable, carry = data[: last_nl + 1], data[last_nl + 1:]
                         consumed += len(usable)
                         for doc in parse_jsonl_bytes(usable):
-                            row = extract_usage_row(doc, project, project_path, pricing)
+                            try:
+                                row = extract_usage_row(doc, project, project_path, pricing)
+                            except Exception as exc:  # a malformed line skips only itself
+                                if path not in self._bad_paths:
+                                    self._bad_paths.add(path)
+                                    logger.warning(
+                                        "usage: skipping a malformed line in %s: %s: %s",
+                                        path, type(exc).__name__, exc,
+                                    )
+                                continue
                             if row is not None:
                                 row["host"] = self.host
                                 if subagent:
