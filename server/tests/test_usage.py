@@ -1324,3 +1324,30 @@ async def test_a_read_failure_after_parsed_rows_drops_only_that_files_unflushed_
     ids = sorted(r["message_id"] for r in _rows(tmp_store))
     assert ids == ["m0", "m1", "m2"]  # the failing file left no partial rows
     assert tmp_store.get_offset(str(bad)) is None
+
+
+def test_store_waits_for_a_competing_writer_instead_of_failing(tmp_path):
+    import sqlite3
+    import threading
+    import time
+
+    from critdash.store import Store
+
+    db = tmp_path / "x.db"
+    first = Store(db)
+    assert first._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+    other = sqlite3.connect(db, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")  # holds the write lock
+
+    def release():
+        time.sleep(0.3)
+        other.rollback()
+
+    t = threading.Thread(target=release)
+    t.start()
+    started = time.monotonic()
+    first.set_offset("/p", 1, 2, 3.0)  # would raise "database is locked" with no timeout
+    t.join()
+    assert time.monotonic() - started >= 0.2
+    assert first.get_offset("/p") == (1, 2, 3.0)
