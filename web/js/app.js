@@ -689,9 +689,7 @@ function applyFull(data) {
 
 function applyPatch(msg) {
   if (!state.data) state.data = {};
-  // Deltas first and all or nothing: when one does not fit what we hold,
-  // change nothing and let the stream fetch a snapshot.
-  if (!applyDeltas(state.data, msg.deltas)) return false;
+  // msg.deltas were already applied by the stream (see applyDeltas below).
   const touchedRoots = new Set(Object.keys(msg.deltas || {}).map((p) => p.split(".")[0]));
   for (const [path, value] of Object.entries(msg.paths || {})) {
     setPath(state.data, path, value);
@@ -718,6 +716,7 @@ const stream = createStream({
   hidden: () => document.hidden,
   hasData: () => !!state.data,
   applyFull,
+  applyDeltas: (deltas) => applyDeltas((state.data ||= {}), deltas),
   applyPatch,
   listDigests: (paths) => digestsFor(state.data, paths),
   // A resync that matches: keep the data, redraw (widgets retry failed

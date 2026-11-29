@@ -4,7 +4,7 @@
 //
 // deps: streamUrl, snapshotUrl, EventSource, fetch, setTimeout, clearTimeout,
 // setInterval, clearInterval, now(), hidden(), hasData(),
-// applyFull(body), applyPatch(msg) (returns false when it did not fit),
+// applyFull(body), applyDeltas(deltas) (false when they do not fit), applyPatch(msg),
 // listDigests(paths), onMatch(), onVersion(v), redrawBeads(),
 // setConn(status), onError(err)
 
@@ -88,11 +88,14 @@ export function createStream(d) {
       resnapshot();
       return;
     }
-    // false: the patch did not fit what we hold (a list delta with no base)
-    if (d.applyPatch(msg) === false) {
+    // Deltas first, all or nothing. One that does not fit what we hold (no
+    // base list, an unknown id) changes nothing: fetch a snapshot instead.
+    if (msg.deltas && d.applyDeltas(msg.deltas) === false) {
       sync.diverged();
       resnapshot();
+      return;
     }
+    d.applyPatch(msg);
   }
 
   // Do the big lists we hold hash to the digests the server sent?

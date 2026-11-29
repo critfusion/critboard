@@ -60,11 +60,8 @@ function rig({ hidden = false, fetchImpl, ES } = {}) {
     streamUrl: "/api/stream", snapshotUrl: "/api/snapshot", EventSource: ES || FakeES, fetch: fakeFetch,
     ...clock, hidden: () => hidden, hasData: () => true,
     applyFull: (b) => { log.full.push(b); data.cur = b; },
-    applyPatch: (m) => {
-      if (!applyDeltas(data.cur, m.deltas)) return false;
-      log.patches.push(m.seq);
-      return true;
-    },
+    applyDeltas: (dl) => applyDeltas(data.cur, dl),
+    applyPatch: (m) => { log.patches.push(m.seq); },
     listDigests: (paths) => digestsFor(data.cur, paths),
     onMatch: () => { log.match += 1; }, onVersion: () => {}, redrawBeads: () => { log.redraws += 1; },
     setConn: (c) => log.conn.push(c), onError: () => { log.errors += 1; },
@@ -341,6 +338,27 @@ await test("a throwing EventSource constructor schedules a reconnect instead of 
   r.clock.advance(1500);
   await tick(); await tick();
   assert.equal(calls, 2);
+});
+
+await test("a delta that does not fit while the fetch is backed off: the next resync still fetches", async () => {
+  const r = rig();
+  r.stream.connect();
+  const es = r.sources[0];
+  es.emit("snapshot", { seq: 1, aux: "a", beads: { items: [bead("a")] } });
+  r.state.next = { ok: false, body: null };
+  es.emit("patch", { seq: 2, paths: { "beads.stats": { open: 9 } }, deltas: { "beads.items": { upsert: [], remove: ["ghost"] } } });
+  await tick(); await tick();
+  assert.equal(r.fetches.length, 1);
+  es.emit("resync", { seq: 2, aux: "a" }); // backed off: no fetch yet, and it must not count as a match
+  await tick(); await tick();
+  assert.equal(r.fetches.length, 1);
+  assert.equal(r.log.match, 0);
+  r.state.next = { ok: true, body: { seq: 2, aux: "a", beads: { items: [bead("a"), bead("n")] } } };
+  r.clock.advance(2500);
+  es.emit("resync", { seq: 2, aux: "a" });
+  await tick(); await tick();
+  assert.equal(r.fetches.length, 2);
+  assert.deepEqual(r.data.cur.beads.items.map((i) => i.id), ["a", "n"]);
 });
 
 console.log(`${passed} passed`);
