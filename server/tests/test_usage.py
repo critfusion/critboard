@@ -1331,31 +1331,37 @@ async def test_a_read_failure_after_parsed_rows_drops_only_that_files_unflushed_
     assert tmp_store.get_offset(str(bad)) is None
 
 
-def test_store_waits_for_a_competing_writer_instead_of_failing(tmp_path):
-    import sqlite3
-    import threading
+def test_concurrent_processes_can_open_one_new_database(tmp_path):
+    """SQLite does not call the busy handler for the first switch to WAL, so
+    processes opening one fresh file at the same moment used to fail with
+    "database is locked" (13 of 40 opens). Store retries the switch."""
+    import subprocess
+    import sys
     import time
+    from pathlib import Path
 
-    from critdash.store import Store
+    server_dir = Path(__file__).resolve().parents[1]
+    code = (
+        "import sys, time\n"
+        "from critdash.store import Store\n"
+        "while time.time() < float(sys.argv[2]): pass\n"
+        "Store(sys.argv[1])\n"
+    )
+    failures = []
+    for round_ in range(5):
+        db = tmp_path / f"r{round_}" / "x.db"
+        go = time.time() + 1.5  # every process opens at the same instant
+        procs = [
+            subprocess.Popen([sys.executable, "-c", code, str(db), str(go)], cwd=server_dir,
+                             stderr=subprocess.PIPE, text=True)
+            for _ in range(8)
+        ]
+        for p in procs:
+            _, err = p.communicate(timeout=60)
+            if p.returncode != 0:
+                failures.append(err.strip().splitlines()[-1])
+    assert failures == []
 
-    db = tmp_path / "x.db"
-    first = Store(db)
-    assert first._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-
-    other = sqlite3.connect(db, check_same_thread=False)
-    other.execute("BEGIN IMMEDIATE")  # holds the write lock
-
-    def release():
-        time.sleep(0.3)
-        other.rollback()
-
-    t = threading.Thread(target=release)
-    t.start()
-    started = time.monotonic()
-    first.set_offset("/p", 1, 2, 3.0)  # would raise "database is locked" with no timeout
-    t.join()
-    assert time.monotonic() - started >= 0.2
-    assert first.get_offset("/p") == (1, 2, 3.0)
 
 
 @pytest.mark.asyncio

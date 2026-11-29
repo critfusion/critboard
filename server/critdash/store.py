@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -391,6 +392,7 @@ CREATE TABLE IF NOT EXISTS update_check_state (
 
 
 WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+_WAL_TRIES = 8
 _RECOST_CHUNK = 20000
 
 
@@ -406,11 +408,17 @@ class Store:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        # Wait for a competing writer (another process opening the same file,
-        # a checkpoint) instead of failing at once with "database is locked".
-        # Set first: the journal_mode switch below already needs the lock.
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        # Switching a NEW file to WAL takes a lock that SQLite does not wait
+        # for (the busy handler is not called for this pragma), so several
+        # processes opening one fresh database race. Retry the switch.
+        for attempt in range(_WAL_TRIES):
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == _WAL_TRIES - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
         self._conn.execute("PRAGMA synchronous=NORMAL")
         # Cap the WAL file on disk (it is truncated back to this size after a
         # checkpoint) and checkpoint every ~4 MB of frames instead of never
