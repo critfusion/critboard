@@ -909,3 +909,15 @@ def test_fixture_beads_carry_created_at_and_no_age_s():
         for item in json.loads((fx / name).read_text())["beads"]["items"]:
             assert "age_s" not in item
             assert item["created_at"]
+
+
+def test_fixture_beads_are_not_updated_or_closed_before_they_were_created():
+    import json
+    from pathlib import Path
+
+    fx = Path(__file__).resolve().parents[2] / "web" / "fixtures"
+    for name in ("snapshot.json", "snapshot-degraded.json", "snapshot-beads-inactive.json"):
+        for item in json.loads((fx / name).read_text())["beads"]["items"]:
+            for key in ("updated_at", "closed_at"):
+                if item.get(key):
+                    assert item[key] >= item["created_at"], (name, item["id"], key)
