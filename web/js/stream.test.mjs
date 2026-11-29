@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { createStream } from "./stream.js";
 import { beadAgeS, fmtDuration } from "./utils.js";
+import { applyDeltas, digestsFor } from "./delta.js";
 
 let passed = 0;
 async function test(name, fn) {
@@ -17,7 +18,7 @@ async function test(name, fn) {
 }
 const tick = () => new Promise((r) => setImmediate(r));
 
-function rig({ hidden = false, fetchImpl } = {}) {
+function rig({ hidden = false, fetchImpl, ES } = {}) {
   let nowMs = Date.parse("2026-11-28T12:00:00Z");
   const timers = [];
   const clock = {
@@ -53,15 +54,22 @@ function rig({ hidden = false, fetchImpl } = {}) {
     const n = state.next;
     return { ok: n.ok, status: n.ok ? 200 : 500, json: async () => n.body };
   });
+  const data = { cur: {} };
   const log = { full: [], patches: [], match: 0, conn: [], errors: 0, redraws: 0 };
   const stream = createStream({
-    streamUrl: "/api/stream", snapshotUrl: "/api/snapshot", EventSource: FakeES, fetch: fakeFetch,
+    streamUrl: "/api/stream", snapshotUrl: "/api/snapshot", EventSource: ES || FakeES, fetch: fakeFetch,
     ...clock, hidden: () => hidden, hasData: () => true,
-    applyFull: (b) => log.full.push(b), applyPatch: (m) => log.patches.push(m.seq),
+    applyFull: (b) => { log.full.push(b); data.cur = b; },
+    applyPatch: (m) => {
+      if (!applyDeltas(data.cur, m.deltas)) return false;
+      log.patches.push(m.seq);
+      return true;
+    },
+    listDigests: (paths) => digestsFor(data.cur, paths),
     onMatch: () => { log.match += 1; }, onVersion: () => {}, redrawBeads: () => { log.redraws += 1; },
     setConn: (c) => log.conn.push(c), onError: () => { log.errors += 1; },
   });
-  return { stream, clock, sources, fetches, state, log };
+  return { stream, clock, sources, fetches, state, log, data, timers };
 }
 
 await test("a gap causes exactly one /api/snapshot fetch; held patches replay after it", async () => {
@@ -203,6 +211,136 @@ await test("a quiet line reconnects after about 45 s; pings keep it open", async
   await tick(); await tick();
   assert.equal(r.sources.length, 2);
   assert.equal(r.fetches.length, 1);
+});
+
+const bead = (id, extra = {}) => ({ id, title: `t ${id}`, ...extra });
+
+await test("a delta applies to the held list; the result equals the full list", async () => {
+  const r = rig();
+  r.stream.connect();
+  const es = r.sources[0];
+  es.emit("snapshot", { seq: 1, aux: "a", beads: { items: [bead("a"), bead("b")] } });
+  es.emit("patch", { seq: 2, paths: {}, deltas: { "beads.items": { upsert: [bead("b", { title: "new" }), bead("c")], remove: ["a"] } } });
+  assert.deepEqual(r.data.cur.beads.items, [bead("b", { title: "new" }), bead("c")]);
+  assert.equal(r.fetches.length, 0);
+});
+
+await test("a delta with no base list (or a removed id we never had) fetches once and never shows a wrong list", async () => {
+  const r = rig();
+  r.stream.connect();
+  const es = r.sources[0];
+  es.emit("snapshot", { seq: 1, aux: "a", beads: { items: [bead("a")] } });
+  r.state.next = { ok: true, body: { seq: 3, aux: "a", beads: { items: [bead("a"), bead("z")] } } };
+  es.emit("patch", { seq: 2, paths: {}, deltas: { "beads.items": { upsert: [], remove: ["ghost"] } } });
+  es.emit("patch", { seq: 3, paths: {}, deltas: { "beads.items": { upsert: [bead("z")], remove: [] } } }); // held
+  assert.deepEqual(r.data.cur.beads.items, [bead("a")]); // not changed by the bad delta
+  await tick(); await tick();
+  assert.equal(r.fetches.length, 1);
+  assert.deepEqual(r.data.cur.beads.items, [bead("a"), bead("z")]); // the fetched list
+  const empty = rig();
+  empty.stream.connect();
+  empty.sources[0].emit("snapshot", { seq: 1, aux: "a" }); // no beads at all
+  empty.sources[0].emit("patch", { seq: 2, paths: {}, deltas: { "beads.items": { upsert: [bead("a")], remove: [] } } });
+  await tick(); await tick();
+  assert.equal(empty.fetches.length, 1);
+});
+
+await test("a delta that arrives after a seq gap fetches and is not applied", async () => {
+  const r = rig();
+  r.stream.connect();
+  const es = r.sources[0];
+  es.emit("snapshot", { seq: 1, aux: "a", beads: { items: [bead("a")] } });
+  r.state.next = { ok: true, body: { seq: 4, aux: "a", beads: { items: [bead("a"), bead("q")] } } };
+  es.emit("patch", { seq: 4, paths: {}, deltas: { "beads.items": { upsert: [bead("q")], remove: [] } } }); // 2, 3 lost
+  await tick(); await tick();
+  assert.equal(r.fetches.length, 1);
+  assert.deepEqual(r.data.cur.beads.items.map((i) => i.id), ["a", "q"]); // q once, not twice
+});
+
+await test("a resync whose list digest differs fetches; one that matches does not", async () => {
+  const r = rig();
+  r.stream.connect();
+  const es = r.sources[0];
+  const items = [bead("a"), bead("b")];
+  es.emit("snapshot", { seq: 5, aux: "a", beads: { items } });
+  es.emit("resync", { seq: 5, aux: "a", lists: digestsFor({ beads: { items } }, ["beads.items"]) });
+  await tick();
+  assert.equal(r.log.match, 1);
+  assert.equal(r.fetches.length, 0);
+  r.state.next = { ok: true, body: { seq: 5, aux: "a", beads: { items: [bead("a"), bead("b", { title: "x" })] } } };
+  es.emit("resync", { seq: 5, aux: "a", lists: { "beads.items": "00000000" } }); // same seq, content differs
+  await tick(); await tick();
+  assert.equal(r.fetches.length, 1);
+  assert.equal(r.log.match, 1);
+});
+
+await test("a lost stream stops the quiet-line watchdog until the next connect", async () => {
+  const r = rig();
+  r.stream.connect();
+  r.sources[0].emit("snapshot", { seq: 1, aux: "a" });
+  assert.equal(r.timers.filter((t) => t.every).length, 1);
+  r.sources[0].l.error[0]();
+  assert.equal(r.sources[0].closed, true);
+  assert.equal(r.timers.filter((t) => t.every).length, 0);
+  r.clock.advance(1500);
+  await tick(); await tick();
+  assert.equal(r.sources.length, 2);
+  assert.equal(r.timers.filter((t) => t.every).length, 1);
+});
+
+await test("the reconnect delay resets on the first snapshot, not on open", async () => {
+  const r = rig();
+  r.stream.connect();
+  const delays = [];
+  for (let i = 0; i < 4; i++) { // the stream opens, then fails: no snapshot frame ever arrives
+    const es = r.sources[r.sources.length - 1];
+    es.emit("open");
+    const before = r.timers.filter((t) => !t.every).length;
+    es.l.error[0]();
+    const t = r.timers.filter((t2) => !t2.every).slice(-1)[0];
+    delays.push(t.ms);
+    r.clock.advance(t.ms + 10);
+    await tick(); await tick();
+  }
+  assert.deepEqual(delays, [1000, 2000, 4000, 8000]);
+  const es = r.sources[r.sources.length - 1];
+  es.emit("open");
+  es.emit("snapshot", { seq: 1, aux: "a" }); // now the server has answered
+  es.l.error[0]();
+  assert.equal(r.timers.filter((t) => !t.every).slice(-1)[0].ms, 1000);
+});
+
+await test("without AbortSignal.timeout the fetch still gets a signal that aborts after 10 s", async () => {
+  const saved = AbortSignal.timeout;
+  AbortSignal.timeout = undefined;
+  try {
+    let seen;
+    const r = rig({ fetchImpl: async (url, opts) => { seen = opts.signal; return new Promise(() => {}); } });
+    r.stream.connect();
+    r.sources[0].emit("snapshot", { seq: 1, aux: "a" });
+    r.sources[0].emit("resync", { seq: 2, aux: "a" });
+    await tick();
+    assert.ok(seen instanceof AbortSignal);
+    assert.equal(seen.aborted, false);
+    r.clock.advance(9000);
+    assert.equal(seen.aborted, false);
+    r.clock.advance(1500);
+    assert.equal(seen.aborted, true);
+  } finally {
+    AbortSignal.timeout = saved;
+  }
+});
+
+await test("a throwing EventSource constructor schedules a reconnect instead of crashing", async () => {
+  let calls = 0;
+  const Throwing = function () { calls += 1; if (calls === 1) throw new Error("no EventSource"); this.l = {}; this.addEventListener = (t, f) => { (this.l[t] ||= []).push(f); }; this.close = () => {}; };
+  const r = rig({ ES: Throwing });
+  r.stream.connect(); // must not throw
+  assert.equal(r.log.errors, 1);
+  assert.ok(r.log.conn.includes("reconnecting"));
+  r.clock.advance(1500);
+  await tick(); await tick();
+  assert.equal(calls, 2);
 });
 
 console.log(`${passed} passed`);
