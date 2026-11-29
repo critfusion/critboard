@@ -658,6 +658,27 @@ class Store:
             row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()[0]
         return row[0], row[1], row[2]
 
+    def change_count(self) -> int:
+        """Rows this connection has changed since it opened: a cheap "did any
+        write land" token for callers that cache a rollup."""
+        with self._lock:
+            return self._conn.total_changes
+
+    def usage_category_by_session(self, since_iso: str) -> list[sqlite3.Row]:
+        """Per-session token sums by category since `since_iso`, with the
+        two cache-write buckets folded into `cache_write`."""
+        with self._lock:
+            return self._conn.execute(
+                """SELECT session_id,
+                        COALESCE(SUM(input),0) AS input,
+                        COALESCE(SUM(output),0) AS output,
+                        COALESCE(SUM(cache_read),0) AS cache_read,
+                        COALESCE(SUM(cache_write_5m + cache_write_1h),0) AS cache_write
+                    FROM usage_events WHERE ts >= ? AND session_id IS NOT NULL
+                    GROUP BY session_id""",
+                (since_iso,),
+            ).fetchall()
+
     def query_usage(self, since_iso: str | None = None, until_iso: str | None = None) -> list[sqlite3.Row]:
         clauses = []
         params: list = []

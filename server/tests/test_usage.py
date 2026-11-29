@@ -1072,7 +1072,7 @@ async def test_failed_insert_leaves_offset_unset_and_rerun_loses_nothing(tmp_pat
 
 def _count_statements(store):
     seen: list[str] = []
-    store._conn.set_trace_callback(lambda sql: seen.append(sql.split(None, 1)[0].upper() if sql.strip() else ""))
+    store._conn.set_trace_callback(lambda sql: seen.append(sql.split(None, 1)[0].upper()))
     return seen
 
 
@@ -1148,3 +1148,33 @@ def test_remote_kimi_day_bucket_counts_when_most_of_it_is_in_window(tmp_store, s
         {"host": "host-b", "day": d, "model": "kimi", "tokens": t, "turns": 1} for d, t in kimi_days.items()
     ])
     assert tmp_store.remote_kimi_usage_totals(since)["tokens"] == expected
+
+
+@pytest.mark.asyncio
+async def test_idle_tick_reuses_rollups_and_a_change_rebuilds_them(tmp_path, tmp_store):
+    now = datetime(2026, 10, 1, 12, 0, 30, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    first = (await c.collect())["usage"]
+    assert first["totals"]["all"]["messages"] == 1
+
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
+    again = (await c.collect())["usage"]
+    assert again == first
+    assert [q for q in seen if "usage_events" in q and "SUM" in q] == []  # no table scan on an idle tick
+
+    # a new message in the transcript changes the store: rollups rebuild
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    with path.open("a") as f:
+        f.write(_assistant_line("m2", "2026-10-01T10:05:00.000Z") + "\n")
+    seen.clear()
+    third = (await c.collect())["usage"]
+    assert third["totals"]["all"]["messages"] == 2
+    assert [q for q in seen if "usage_events" in q and "SUM" in q]
+
+    # the minute rolls over with no data change: time-relative windows rebuild
+    seen.clear()
+    c._now = lambda: now + timedelta(minutes=1)
+    await c.collect()
+    assert [q for q in seen if "usage_events" in q and "SUM" in q]

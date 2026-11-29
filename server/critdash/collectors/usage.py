@@ -366,6 +366,12 @@ class UsageCollector(BaseCollector):
         self.store = store
         self._pricing = pricing or {}
         self.host = host
+        # (store change count, local-day start, minute) -> rollups. A rollup
+        # scans the whole usage table, so an idle tick reuses the last one:
+        # it is rebuilt when any row changed, the local day rolled over, or
+        # the minute changed (the 1h/5m/24h windows are relative to now).
+        self._rollup_key: tuple | None = None
+        self._rollup_cache: dict | None = None
 
     def _current_pricing(self) -> dict:
         if self.ctx is not None and self.ctx.pricing:
@@ -394,8 +400,19 @@ class UsageCollector(BaseCollector):
         return {"usage": usage_data, "_inserted": inserted}
 
     def _rollup_and_update_ctx(self) -> dict:
+        if self.store is None:
+            return self._compute_rollups()
+        now = self._now()
+        key = (
+            self.store.change_count(),
+            local_day_start_utc_iso(now, self._tz_name()),
+            now.strftime("%Y%m%d%H%M"),
+        )
+        if key == self._rollup_key and self._rollup_cache is not None:
+            return self._rollup_cache
         usage_data = self._compute_rollups()
         self._update_ctx_session_map()
+        self._rollup_key, self._rollup_cache = key, usage_data
         return usage_data
 
     def _ingest(self) -> int:
@@ -683,18 +700,10 @@ class UsageCollector(BaseCollector):
                 continue
             today_by_session[sid] = row
 
-        session_category_rows = self.store.query_usage(since_iso=today_start)
-        category_by_session: dict[str, dict] = {}
-        for r in session_category_rows:
-            sid = r["session_id"]
-            if not sid:
-                continue
-            default_agg = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-            agg = category_by_session.setdefault(sid, default_agg)
-            agg["input"] += r["input"]
-            agg["output"] += r["output"]
-            agg["cache_read"] += r["cache_read"]
-            agg["cache_write"] += r["cache_write_5m"] + r["cache_write_1h"]
+        category_by_session = {
+            r["session_id"]: {k: r[k] for k in ("input", "output", "cache_read", "cache_write")}
+            for r in self.store.usage_category_by_session(today_start)
+        }
 
         last_activity_rows = self.store.usage_last_activity_by_session()
         sidechain_rows = self.store.usage_sidechain_recent_counts(since_5m)
