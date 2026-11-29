@@ -1,4 +1,4 @@
-import { el, fmtDuration, priorityColorVar, mobileLimit, renderWithShowAll, sourceIssueNotice } from "../utils.js";
+import { el, beadAgeS, fmtDuration, priorityColorVar, mobileLimit, renderWithShowAll, sourceIssueNotice } from "../utils.js";
 import { openBeadModal } from "../detail.js";
 import {
   classifyBeadRouting,
@@ -40,7 +40,7 @@ function beadCard(bead, data, humanLabels) {
 
   const metaRow = el("div", { style: "display:flex; justify-content:space-between; font-size:9px;" }, [
     el("span", { class: "dim" }, bead.assignee || "unassigned"),
-    el("span", { class: "faint mono" }, fmtDuration(bead.age_s)),
+    el("span", { class: "faint mono" }, fmtDuration(beadAgeS(bead))),
   ]);
   card.appendChild(metaRow);
 

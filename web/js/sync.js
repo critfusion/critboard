@@ -1,0 +1,51 @@
+// Stream sync state. The server numbers every patch (seq) and sends a small
+// resync event {seq, aux} each minute instead of the full snapshot. This
+// object decides what the client does with each event. Pure logic, no DOM.
+
+export function createSync() {
+  let seq = null;
+  let aux = null;
+  let fetching = false;
+  let held = [];
+  return {
+    // A full body arrived (stream connect or /api/snapshot). Returns the
+    // patches held during the fetch; feed each one back through patch().
+    snapshot(body) {
+      seq = typeof body.seq === "number" ? body.seq : null;
+      aux = body.aux ?? null;
+      fetching = false;
+      const pending = held;
+      held = [];
+      return pending;
+    },
+    // "apply" | "skip" | "hold" | "fetch"
+    patch(msg) {
+      if (seq === null || typeof msg.seq !== "number") return "apply"; // server without seq
+      if (fetching) {
+        held.push(msg);
+        return "hold";
+      }
+      if (msg.seq <= seq) return "skip"; // already inside the last snapshot
+      if (msg.seq === seq + 1) {
+        seq = msg.seq;
+        return "apply";
+      }
+      fetching = true; // a patch was lost
+      held = [msg];
+      return "fetch";
+    },
+    // "match" | "hold" | "fetch"
+    resync(msg) {
+      if (fetching) return "hold";
+      if (seq !== null && msg.seq === seq && msg.aux === aux) return "match";
+      fetching = true;
+      held = [];
+      return "fetch";
+    },
+    // The fetch failed: allow the next event to try again.
+    fetchFailed() {
+      fetching = false;
+      held = [];
+    },
+  };
+}

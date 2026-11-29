@@ -1,5 +1,6 @@
 import {
   el,
+  beadAgeS,
   fmtDuration,
   priorityColorVar,
   loadJSON,
@@ -49,7 +50,7 @@ const COLUMNS = [
   { key: "assignee", label: "ASSIGNEE", type: "text", num: false, get: (b) => b.assignee || "" },
   { key: "routing", label: "ROUTE", type: "text", num: false, get: (b, data, humanLabels) => classifyBeadRouting(b, data?.dispatch, humanLabels).state },
   { key: "repo", label: "REPO", type: "text", num: false, get: (b) => b.repo || "" },
-  { key: "age", label: "AGE", type: "number", num: true, get: (b) => (b.age_s === null || b.age_s === undefined ? null : Number(b.age_s)) },
+  { key: "age", label: "AGE", type: "number", num: true, get: (b) => beadAgeS(b) },
 ];
 
 const SEARCH_FIELDS = ["id", "title", "status", "assignee", "repo"];
@@ -311,7 +312,7 @@ function routingPill(b, dispatch, humanLabels, withLabel = false) {
 // this way (see idleReason()).
 function ageContent(b, dispatch, humanLabels) {
   const reason = idleReason(b, dispatch, humanLabels);
-  const text = document.createTextNode(fmtDuration(b.age_s));
+  const text = document.createTextNode(fmtDuration(beadAgeS(b)));
   if (!reason) return [text];
   return [
     text,

@@ -237,3 +237,131 @@ async def test_collect_one_skips_git_log_while_head_is_unchanged(tmp_path, monke
     third = await collect_one(str(repo), str(tmp_path), 5.0, cache)
     assert calls == ["status", "log"]
     assert third["last_commit_msg"] == "second commit"
+
+
+# -- stat-key sweep: skip worktrees whose git state did not move ------------
+
+from critdash.collectors import worktrees as wt_mod  # noqa: E402
+from critdash.collectors.worktrees import WorktreesCollector, stat_key  # noqa: E402
+
+
+def _sweep_collector(tmp_path, monkeypatch, n=5, refresh_s=300.0):
+    """A collector over n repos that records which paths `git status` ran on."""
+    root = tmp_path / "repos"
+    repos = [make_repo(root / f"r{i}") for i in range(n)]
+    ran: list[str] = []
+    real = wt_mod.collect_one
+
+    async def counting(dir_, *args, **kw):
+        ran.append(dir_)
+        return await real(dir_, *args, **kw)
+
+    monkeypatch.setattr(wt_mod, "collect_one", counting)
+    c = WorktreesCollector(repo_roots=[str(root)], full_refresh_s=refresh_s)
+    c.interval_s = 60.0
+    return c, repos, ran
+
+
+async def _tick(c, ran):
+    ran.clear()
+    out = await c.collect()
+    return {w["path"]: w for w in out["worktrees"]}, set(ran)
+
+
+@pytest.mark.asyncio
+async def test_unchanged_worktrees_are_not_re_checked(tmp_path, monkeypatch):
+    c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=5, refresh_s=3000.0)
+    _wts, first = await _tick(c, ran)
+    assert len(first) == 5
+    wts, second = await _tick(c, ran)
+    # only the round-robin share runs: ceil(5 * 60 / 3000) = 1
+    assert len(second) == 1
+    assert len(wts) == 5  # the skipped ones still appear, from the cache
+
+
+@pytest.mark.asyncio
+async def test_new_commit_is_picked_up_on_the_next_tick(tmp_path, monkeypatch):
+    c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=5, refresh_s=3000.0)
+    await _tick(c, ran)
+    victim = repos[-1]
+    (victim / "b.txt").write_text("x\n")
+    _git(victim, "add", "b.txt")
+    _git(victim, "commit", "-q", "-m", "second")
+    wts, second = await _tick(c, ran)
+    assert str(victim) in second
+    assert wts[str(victim)]["last_commit_msg"] == "second"
+
+
+@pytest.mark.asyncio
+async def test_staging_a_file_is_picked_up_on_the_next_tick(tmp_path, monkeypatch):
+    c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=5, refresh_s=3000.0)
+    await _tick(c, ran)
+    victim = repos[-1]
+    (victim / "a.txt").write_text("changed\n")
+    _git(victim, "add", "a.txt")  # touches the index
+    wts, second = await _tick(c, ran)
+    assert str(victim) in second
+    assert wts[str(victim)]["staged"] == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_that_moves_the_upstream_ref_is_picked_up(tmp_path, monkeypatch):
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", str(bare))
+    c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=5, refresh_s=3000.0)
+    victim = repos[-1]
+    _git(victim, "remote", "add", "origin", str(bare))
+    _git(victim, "push", "-q", "-u", "origin", "main")
+    other = tmp_path / "other"
+    _git(tmp_path, "clone", "-q", "-b", "main", str(bare), str(other))
+    _git(other, "config", "user.email", "t@example.com")
+    _git(other, "config", "user.name", "T")
+    await _tick(c, ran)
+    (other / "c.txt").write_text("c\n")
+    _git(other, "add", "c.txt")
+    _git(other, "commit", "-q", "-m", "remote work")
+    _git(other, "push", "-q", "origin", "main")
+    _git(victim, "fetch", "-q", "origin")  # moves refs/remotes/origin/main only
+    wts, second = await _tick(c, ran)
+    assert str(victim) in second
+    assert wts[str(victim)]["behind"] == 1
+
+
+@pytest.mark.asyncio
+async def test_every_worktree_is_re_checked_within_the_bound(tmp_path, monkeypatch):
+    # 10 repos, interval 60 s, bound 300 s: ceil(10 * 60 / 300) = 2 per tick,
+    # so a full pass takes 5 ticks.
+    c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=10, refresh_s=300.0)
+    await _tick(c, ran)
+    victim = repos[3]
+    (victim / "a.txt").write_text("edited, never staged\n")  # index untouched
+    seen: set[str] = set()
+    for _ in range(5):
+        wts, ticked = await _tick(c, ran)
+        seen |= ticked
+    assert seen == {str(r) for r in repos}
+    assert wts[str(victim)]["dirty"] == 1  # the edit shows by the end of the bound
+
+
+@pytest.mark.asyncio
+async def test_a_removed_worktree_leaves_the_cache(tmp_path, monkeypatch):
+    c, repos, ran = _sweep_collector(tmp_path, monkeypatch, n=3, refresh_s=3000.0)
+    await _tick(c, ran)
+    import shutil
+    shutil.rmtree(repos[0])
+    wts, _ = await _tick(c, ran)
+    assert str(repos[0]) not in wts
+    assert str(repos[0]) not in c._swept
+
+
+def test_stat_key_follows_a_linked_worktree_to_the_shared_refs(tmp_path):
+    main = make_repo(tmp_path / "main")
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", "-q", "-b", "feat", str(linked))
+    before = stat_key(str(linked))
+    assert before is not None
+    (linked / "n.txt").write_text("n\n")
+    _git(linked, "add", "n.txt")
+    _git(linked, "commit", "-q", "-m", "on feat")  # moves refs/heads/feat in the MAIN gitdir
+    assert stat_key(str(linked)) != before
+    assert stat_key(str(tmp_path)) is None  # not a repo

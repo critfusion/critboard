@@ -3,7 +3,7 @@
 // readable size" so bead_board.js and bead_table.js (etc.) don't each grow
 // a bespoke popup. Not a widget itself -- a shared helper, like utils.js.
 
-import { el, fmtAbsTime, fmtRelTime, fmtDuration, fmtPct, priorityColorVar, statusColorVar } from "./utils.js";
+import { el, beadAgeS, fmtAbsTime, fmtRelTime, fmtDuration, fmtPct, priorityColorVar, statusColorVar } from "./utils.js";
 import { renderMarkdownLite } from "./markdown.js";
 import * as modal from "./modal.js";
 
@@ -131,7 +131,7 @@ function renderBeadBody(bodyEl, id, data) {
   const createdAt = fetched?.created_at ?? bead?.created_at;
   const updatedAt = fetched?.updated_at ?? bead?.updated_at;
   const closedAt = fetched?.closed_at ?? bead?.closed_at;
-  const ageS = bead?.age_s;
+  const ageS = beadAgeS({ created_at: createdAt });
   const parent = fetched?.parent ?? bead?.parent;
   const blockedBy = fetched?.blocked_by ?? bead?.blocked_by ?? [];
   const blocks = fetched?.blocks ?? bead?.blocks ?? [];

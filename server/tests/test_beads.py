@@ -1,5 +1,6 @@
 import json
 import sys
+import time
 
 import pytest
 
@@ -154,11 +155,13 @@ def test_transform_item_shape(fixtures_dir):
     item = transform_item(items_raw[0], blocked_by, blocks)
     for key in (
         "id", "title", "status", "priority", "type", "assignee", "labels",
-        "created_at", "updated_at", "closed_at", "age_s", "blocked_by",
+        "created_at", "updated_at", "closed_at", "blocked_by",
         "blocks", "parent", "repo", "url",
     ):
         assert key in item
     assert item["type"] in ("task", "bug", "feature", "epic", "chore")
+    # a time-derived field would differ every tick and re-send the whole list
+    assert "age_s" not in item
     assert isinstance(item["labels"], list)
 
 
@@ -194,6 +197,32 @@ async def test_collect_end_to_end(fixtures_dir, tmp_path, monkeypatch):
     assert set(b["stats"].keys()) == {"open", "in_progress", "blocked", "closed_today", "ready"}
     assert isinstance(b["items"], list) and len(b["items"]) == len(json.loads(list_text))
     assert set(b["lanes"].keys()) == {"ready", "in_progress", "blocked", "review"}
+
+
+@pytest.mark.asyncio
+async def test_unchanged_bead_list_sends_no_second_patch(fixtures_dir, tmp_path, monkeypatch):
+    """Two ticks over the same bd output, a clock second apart, must publish
+    one patch: a time-derived field in the items would re-send the list."""
+    from critdash.state import SnapshotStore
+
+    texts = {k: (fixtures_dir / f"bd_{k}.json").read_text() for k in ("list", "stats", "ready")}
+
+    async def fake_run(cmd, timeout=20.0):
+        for k, text in texts.items():
+            if f" {k} " in cmd:
+                return text
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(beads_mod, "_run", fake_run)
+    env_path = tmp_path / "env"
+    env_path.write_text("")
+    collector = BeadsCollector(bd_bin=sys.executable, beads_env=str(env_path))
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_path("beads", (await collector.collect())["beads"])
+    time.sleep(1.1)
+    snap.update_path("beads", (await collector.collect())["beads"])
+    assert q.qsize() == 1
 
 
 @pytest.mark.asyncio

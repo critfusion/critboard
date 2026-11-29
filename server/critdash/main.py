@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .background import background_loops
@@ -122,6 +123,11 @@ def build_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # /api/snapshot is ~2.5 MB of JSON and a phone fetches it on connect.
+    # Starlette leaves text/event-stream uncompressed, so the SSE stream
+    # (which must flush per event) is not touched.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     @app.middleware("http")
     async def no_cache_for_reloadables(request: Request, call_next):

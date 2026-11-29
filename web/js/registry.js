@@ -81,14 +81,14 @@ export const dependencies = {
   host_health: ["hosts", "usage"],
   // usage_history fetches its own data from /api/history/usage (not the
   // snapshot), so an SSE patch never has anything for it to react to. It
-  // still gets a full render() on every snapshot resync (~60s), which is
+  // still gets a full render() on every resync event (~60s), which is
   // the "re-render retries the fetch" behaviour called for in the build
   // contract.
   usage_history: [],
   // provider_quota fetches its own data from /api/quota (never the
   // snapshot, and GET /api/quota never makes a live provider call -- see
   // web/js/widgets/provider_quota.js). Same "no patch dependency, re-render
-  // retries the fetch on snapshot resync" contract as usage_history above.
+  // retries the fetch on resync" contract as usage_history above.
   provider_quota: [],
 };
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import zlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -111,6 +112,10 @@ class SnapshotStore:
         # hold that value). Hashing the JSON, not comparing objects, so a
         # collector that mutates and re-returns one dict is still seen.
         self._published: dict[str, int] = {}
+        # Counts every patch sent. Patch events carry it, so a client can see
+        # a gap; the resync event carries it, so a client that is current
+        # needs no full snapshot.
+        self.seq = 0
 
     def close(self) -> None:
         """Server is shutting down: wake every SSE stream so it ends. An open
@@ -124,10 +129,8 @@ class SnapshotStore:
     def set_settings_provider(self, provider: Callable[[], dict]) -> None:
         """Register the callable main.py uses to compute the "settings"
         block (timezone, bead_reply_enabled, etc. -- derived from config,
-        which this store knows nothing about). Every "snapshot" SSE event
-        this store publishes -- the initial frame AND every periodic resync
-        frame -- must carry settings, so publish_resync() calls this too;
-        see main.py's _snapshot_with_settings/_settings_block."""
+        which this store knows nothing about). aux_rev() hashes it into the
+        resync event."""
         self._settings_provider = provider
 
     def subscribe(self) -> asyncio.Queue:
@@ -158,7 +161,8 @@ class SnapshotStore:
         for other in [k for k in self._published if k.split(".")[0] == root]:
             del self._published[other]
         self._published[path] = digest
-        self._publish("patch", {"paths": {path: value}})
+        self.seq += 1
+        self._publish("patch", {"paths": {path: value}, "seq": self.seq})
 
     def touch(self) -> None:
         self.snapshot["generated_at"] = now_iso()
@@ -198,18 +202,27 @@ class SnapshotStore:
         self.touch()
         return self.snapshot
 
+    def aux_rev(self) -> str:
+        """Hash of the state a client gets only from a snapshot, not from a
+        patch: the settings block and the version. A change here makes the
+        resync event differ, so the client fetches a new snapshot."""
+        settings = self._settings_provider() if self._settings_provider is not None else {}
+        raw = json.dumps([settings, self.snapshot.get("version")], sort_keys=True)
+        return f"{zlib.crc32(raw.encode()):08x}"
+
+    def with_sync(self, body: dict) -> dict:
+        """Add the sync fields to a snapshot body: the patch counter and the
+        aux hash a later resync event is compared against."""
+        body["seq"] = self.seq
+        body["aux"] = self.aux_rev()
+        return body
+
     def publish_resync(self) -> None:
-        """Periodic (every 60s) re-broadcast of the full snapshot as a fresh
-        "snapshot" SSE event -- same event name and shape as the initial
-        stream frame. The frontend replaces state.data wholesale on this
-        event (see app.js), so it must carry "settings" too, or a running
-        page silently loses bead_reply_enabled/timezone/etc. a minute after
-        load. Copy the snapshot dict (as main.py's _snapshot_with_settings
-        does) so "settings" is never written into the stored snapshot."""
-        body = dict(self.full_snapshot())
-        if self._settings_provider is not None:
-            body["settings"] = self._settings_provider()
-        self._publish("snapshot", body)
+        """Periodic (every 60s) event that holds only {seq, aux}. A client
+        whose patch counter and aux hash match it keeps its state and
+        re-renders (widgets retry failed fetches on that). Any other client
+        fetches /api/snapshot. The full body is sent only on connect."""
+        self._publish("resync", {"seq": self.seq, "aux": self.aux_rev()})
 
     def publish_ping(self) -> None:
         self._publish("ping", {})

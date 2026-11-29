@@ -215,16 +215,6 @@ def is_review_lane(item: dict) -> bool:
     return False
 
 
-def _age_s(created_at: str | None) -> int | None:
-    if not created_at:
-        return None
-    try:
-        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return int((datetime.now(UTC) - created).total_seconds())
-
-
 def build_dependency_maps(items: list[dict]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     blocked_by: dict[str, list[str]] = {}
     blocks: dict[str, list[str]] = {}
@@ -254,7 +244,6 @@ def transform_item(item: dict, blocked_by: dict, blocks: dict) -> dict:
         "created_at": item.get("created_at"),
         "updated_at": item.get("updated_at"),
         "closed_at": item.get("closed_at"),
-        "age_s": _age_s(item.get("created_at")),
         "blocked_by": blocked_by.get(bid, []),
         "blocks": blocks.get(bid, []),
         "parent": item.get("parent"),

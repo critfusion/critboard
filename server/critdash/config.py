@@ -104,6 +104,10 @@ DEFAULT_SOURCES = {
     },
     "worktree_worker_pool": 32,
     "worktree_git_timeout_s": 5,
+    # A worktree whose HEAD, index and refs did not change is not re-checked
+    # each tick; it is re-checked at least this often (seconds). Bounds how
+    # stale a dirty count can get after an edit that does not touch the index.
+    "worktrees_full_refresh_s": 600,
     "repo_scan_depth": 4,
     "worktree_skip_dirs": [
         "node_modules", ".venv", "venv", "vendor", "site-packages", ".cache",

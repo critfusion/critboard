@@ -96,7 +96,7 @@ def test_static_mount_is_last():
 
 def test_middleware_stack_is_pinned():
     names = [m.cls.__name__ for m in app.user_middleware]
-    assert names == ["BaseHTTPMiddleware", "CORSMiddleware"]
+    assert names == ["BaseHTTPMiddleware", "GZipMiddleware", "CORSMiddleware"]
 
 
 def test_app_state_hooks_exist():

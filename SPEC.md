@@ -122,7 +122,6 @@ Notes on real shapes observed on this host:
       "assignee": "localhost-claude",
       "labels": ["needs-codex"],
       "created_at": "…", "updated_at": "…", "closed_at": null,
-      "age_s": 86400,
       "blocked_by": ["demo-fleet-x2l4"],
       "blocks": [],
       "parent": "demo-fleet-78jr",
@@ -229,9 +228,13 @@ Notes on real shapes observed on this host:
 
 ### `GET /api/stream` — Server-Sent Events
 
-- `event: snapshot` — full `Snapshot` JSON, sent once on connect and every 60s as a resync.
-- `event: patch`   — `{"paths": {"agents": [...], "usage.burn": {...}}}` — a shallow map of
-  dotted top-level keys to their new value. Client merges by replacing at that path.
+- `event: snapshot` — full `Snapshot` JSON plus `settings`, `seq` and `aux`. Sent once on connect.
+- `event: patch`   — `{"paths": {"agents": [...], "usage.burn": {...}}, "seq": 12}` — a shallow
+  map of dotted top-level keys to their new value. Client merges by replacing at that path.
+  `seq` counts patches. A client that sees a gap fetches `GET /api/snapshot`.
+- `event: resync`  — `{"seq": 12, "aux": "1a2b3c4d"}` every 60s. `aux` hashes the settings block and
+  the version. A client whose `seq` and `aux` match keeps its state and re-renders; any other client
+  fetches `GET /api/snapshot`.
 - `event: ping`    — `{}` every 15s so proxies keep the connection open.
 
 ### Other endpoints

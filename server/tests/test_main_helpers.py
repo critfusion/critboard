@@ -627,6 +627,16 @@ def test_snapshot_includes_settings_block_with_default_timezone(isolated_app):
     assert settings["refresh_preset"] == "normal"
 
 
+def test_snapshot_carries_sync_fields_and_is_gzipped_when_asked(isolated_app):
+    resp = isolated_app.get("/api/snapshot", headers={"Accept-Encoding": "gzip"})
+    assert resp.headers["content-encoding"] == "gzip"
+    body = resp.json()
+    assert isinstance(body["seq"], int)
+    assert isinstance(body["aux"], str) and len(body["aux"]) == 8
+    plain = isolated_app.get("/api/snapshot", headers={"Accept-Encoding": "identity"})
+    assert "content-encoding" not in plain.headers
+
+
 def test_snapshot_settings_timezone_reflects_saved_layout(isolated_app):
     doc = {
         "version": 1, "grid": {"columns": 12, "row_height": 80, "gap": 14},
