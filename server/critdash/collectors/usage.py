@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import glob
 import json
+import logging
 import os
 from datetime import UTC, datetime, timedelta
 
@@ -37,6 +38,7 @@ from ..store import zero_fill_hourly
 from ..tzutil import ctx_tz_name, local_day_start_utc_iso
 from . import BaseCollector
 
+logger = logging.getLogger("critdash.collectors.usage")
 _PROJECT_DIR_CACHE: dict[str, str] = {}
 _INGEST_BATCH_ROWS = 5000
 _READ_BLOCK_BYTES = 4 * 1024 * 1024
@@ -109,7 +111,7 @@ def parse_jsonl_bytes(data: bytes) -> list[dict]:
 
 
 def extract_usage_row(doc: dict, project: str, project_path: str, pricing: dict) -> dict | None:
-    if doc.get("type") != "assistant":
+    if not isinstance(doc, dict) or doc.get("type") != "assistant":
         return None
     message = doc.get("message") or {}
     model = message.get("model")
@@ -371,6 +373,7 @@ class UsageCollector(BaseCollector):
         # scans the whole usage table, so an idle tick reuses the last one:
         # it is rebuilt when any row changed, the local day rolled over, or
         # the minute changed (the 1h/5m/24h windows are relative to now).
+        self._bad_paths: set[str] = set()  # paths already logged as unreadable
         self._rollup_key: tuple | None = None
         self._rollup_cache: dict | None = None
 
@@ -449,48 +452,62 @@ class UsageCollector(BaseCollector):
                 new_offsets.append((path, inode, size, st.st_mtime))
                 continue
 
-            subagent = _is_subagent_path(path)
-            # <project>/<session-id>/subagents/<file> vs <project>/<file>
-            project_dir = os.path.dirname(os.path.dirname(path)) if subagent else os.path.dirname(path)
-            dirname = os.path.basename(os.path.dirname(project_dir) if subagent else project_dir)
-            project, project_path = project_name_from_dir(dirname)
-            file_agent_id = None
-            if subagent:
-                stem = os.path.basename(path)[: -len(".jsonl")]
-                file_agent_id = stem[len("agent-"):] if stem.startswith("agent-") else stem
+            rows_before = len(new_rows)
+            flushing = False
+            try:
+                subagent = _is_subagent_path(path)
+                # <project>/<session-id>/subagents/<file> vs <project>/<file>
+                project_dir = os.path.dirname(os.path.dirname(path)) if subagent else os.path.dirname(path)
+                dirname = os.path.basename(os.path.dirname(project_dir) if subagent else project_dir)
+                project, project_path = project_name_from_dir(dirname)
+                file_agent_id = None
+                if subagent:
+                    stem = os.path.basename(path)[: -len(".jsonl")]
+                    file_agent_id = stem[len("agent-"):] if stem.startswith("agent-") else stem
 
-            # Bounded reads: the first backfill meets transcripts of hundreds
-            # of MB, and parsing one whole file into dicts at once peaked
-            # at gigabytes. The offset only ever advances past a complete
-            # line, and a flush commits the rows with the offset they cover.
-            consumed = offset
-            carry = b""
-            with open(path, "rb") as f:
-                f.seek(offset)
-                while block := f.read(_READ_BLOCK_BYTES):
-                    data = carry + block
-                    last_nl = data.rfind(b"\n")
-                    if last_nl == -1:
-                        carry = data
-                        continue
-                    usable, carry = data[: last_nl + 1], data[last_nl + 1:]
-                    consumed += len(usable)
-                    for doc in parse_jsonl_bytes(usable):
-                        row = extract_usage_row(doc, project, project_path, pricing)
-                        if row is not None:
-                            row["host"] = self.host
-                            if subagent:
-                                row["is_sidechain"] = 1
-                                row["agent_id"] = row["agent_id"] or file_agent_id
-                            new_rows.append(row)
-                    # One transaction per batch, not per file: rows land before
-                    # their offsets in the same commit, so a stop mid-backfill
-                    # re-reads the file instead of skipping its rows.
-                    if len(new_rows) >= _INGEST_BATCH_ROWS:
-                        new_offsets.append((path, inode, consumed, st.st_mtime))
-                        inserted += self.store.apply_ingest(new_rows, new_offsets)
-                        new_rows, new_offsets = [], []
-            new_offsets.append((path, inode, consumed, st.st_mtime))
+                # Bounded reads: the first backfill meets transcripts of hundreds
+                # of MB, and parsing one whole file into dicts at once peaked
+                # at gigabytes. The offset only ever advances past a complete
+                # line, and a flush commits the rows with the offset they cover.
+                consumed = offset
+                carry = b""
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    while block := f.read(_READ_BLOCK_BYTES):
+                        data = carry + block
+                        last_nl = data.rfind(b"\n")
+                        if last_nl == -1:
+                            carry = data
+                            continue
+                        usable, carry = data[: last_nl + 1], data[last_nl + 1:]
+                        consumed += len(usable)
+                        for doc in parse_jsonl_bytes(usable):
+                            row = extract_usage_row(doc, project, project_path, pricing)
+                            if row is not None:
+                                row["host"] = self.host
+                                if subagent:
+                                    row["is_sidechain"] = 1
+                                    row["agent_id"] = row["agent_id"] or file_agent_id
+                                new_rows.append(row)
+                        # One transaction per batch, not per file: rows land before
+                        # their offsets in the same commit, so a stop mid-backfill
+                        # re-reads the file instead of skipping its rows.
+                        if len(new_rows) >= _INGEST_BATCH_ROWS:
+                            new_offsets.append((path, inode, consumed, st.st_mtime))
+                            flushing = True
+                            inserted += self.store.apply_ingest(new_rows, new_offsets)
+                            flushing = False
+                            new_rows, new_offsets = [], []
+                            rows_before = 0
+                new_offsets.append((path, inode, consumed, st.st_mtime))
+            except Exception as exc:  # one bad file must not drop the other files' rows
+                if flushing:
+                    raise  # a store failure is not this file's fault
+                del new_rows[rows_before:]  # unflushed rows of this file; the offset did not move
+                if path not in self._bad_paths:
+                    self._bad_paths.add(path)
+                    logger.warning("usage: skipping %s: %s: %s", path, type(exc).__name__, exc)
+                continue
 
         inserted += self.store.apply_ingest(new_rows, new_offsets)
         return inserted
