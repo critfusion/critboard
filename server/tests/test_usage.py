@@ -1365,6 +1365,8 @@ async def test_rollups_rebuild_at_most_once_per_interval_even_when_rows_keep_lan
     path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
     c = _usage_collector(tmp_store, glob_, now=now)
     c.rollup_interval_s = 60.0
+    mono = {"t": 1000.0}
+    c._monotonic = lambda: mono["t"]
     assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1
 
     seen: list[str] = []
@@ -1376,22 +1378,66 @@ async def test_rollups_rebuild_at_most_once_per_interval_even_when_rows_keep_lan
     for i in range(2, 5):  # a new row every 10 s tick, inside the interval
         with path.open("a") as f:
             f.write(_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") + "\n")
-        c._now = lambda i=i: now + timedelta(seconds=10 * (i - 1))
-        out = (await c.collect())
+        mono["t"] += 10
+        out = await c.collect()
         assert out["_inserted"] == 1  # ingest still runs every tick
         assert out["usage"]["totals"]["all"]["messages"] == 1  # last rollup is published
     assert scans() == []
 
-    c._now = lambda: now + timedelta(seconds=61)  # interval over: rebuild with every row
+    mono["t"] += 31  # 61 s since the rebuild: rebuild with every row
     assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 4
     assert scans()
 
+    # a wall-clock step backwards must not freeze the rollups: only the
+    # monotonic clock times the throttle
+    with path.open("a") as f:
+        f.write(_assistant_line("m5", "2026-10-01T10:09:00.000Z") + "\n")
+    c._now = lambda: now - timedelta(hours=3)
+    mono["t"] += 61
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 5
+
     # a local-day rollover rebuilds at once, even inside the interval
     c._now = lambda: datetime(2026, 10, 1, 23, 59, 30, tzinfo=UTC)
-    await c.collect()  # rebuild (interval since the last one is long over)
+    mono["t"] += 61
+    await c.collect()
     with path.open("a") as f:
         f.write(_assistant_line("m9", "2026-10-02T00:00:05.000Z") + "\n")
-    c._now = lambda: datetime(2026, 10, 2, 0, 0, 10, tzinfo=UTC)  # 40 s later, new day
+    c._now = lambda: datetime(2026, 10, 2, 0, 0, 10, tzinfo=UTC)
+    mono["t"] += 10
     seen.clear()
     await c.collect()
     assert scans()
+
+
+@pytest.mark.asyncio
+async def test_session_map_rebuilds_every_tick_while_rollups_are_throttled(tmp_path, tmp_store):
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    ctx = _ctx(tmp_path)
+    c = _usage_collector(tmp_store, glob_, ctx=ctx, now=now)
+    c.rollup_interval_s = 60.0
+    c._monotonic = lambda: 1000.0
+    await c.collect()
+    assert ctx.usage_by_session[PARENT]["msg_count_today"] == 1
+
+    with path.open("a") as f:
+        f.write(_assistant_line("m2", "2026-10-01T11:00:00.000Z") + "\n")
+    out = await c.collect()  # same instant: the heavy rollups are throttled
+    assert out["usage"]["totals"]["all"]["messages"] == 1
+    card = ctx.usage_by_session[PARENT]
+    assert card["msg_count_today"] == 2
+    assert card["last_activity"] == "2026-10-01T11:00:00.000Z"
+
+
+@pytest.mark.asyncio
+async def test_session_map_is_bounded_to_the_recent_window(tmp_path, tmp_store):
+    now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[
+        _assistant_line("old", "2026-10-01T10:00:00.000Z", session="old-session"),
+        _assistant_line("new", "2026-10-10T11:00:00.000Z"),
+    ])
+    ctx = _ctx(tmp_path)
+    c = _usage_collector(tmp_store, glob_, ctx=ctx, now=now)
+    await c.collect()
+    assert set(ctx.usage_by_session) == {PARENT}  # a session idle for over 48 h is not scanned

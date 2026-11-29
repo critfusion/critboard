@@ -31,6 +31,7 @@ import glob
 import json
 import logging
 import os
+import time
 from datetime import UTC, datetime, timedelta
 
 from ..pricing import PRICED_PROVIDERS, compute_cost_usd, compute_provider_cost_usd
@@ -42,6 +43,9 @@ logger = logging.getLogger("critdash.collectors.usage")
 _PROJECT_DIR_CACHE: dict[str, str] = {}
 _INGEST_BATCH_ROWS = 5000
 _READ_BLOCK_BYTES = 4 * 1024 * 1024
+# The ctx session map covers sessions active in this window; the cards it feeds
+# are for live sessions, and a bounded scan keeps the per-tick rebuild cheap.
+_SESSION_RECENT_H = 48
 
 
 def decode_project_dir(dirname: str) -> str:
@@ -374,7 +378,7 @@ class UsageCollector(BaseCollector):
         # it is rebuilt when any row changed, the local day rolled over, or
         # the minute changed (the 1h/5m/24h windows are relative to now).
         self.rollup_interval_s = rollup_interval_s
-        self._rollup_at = datetime.min.replace(tzinfo=UTC)
+        self._rollup_at = float("-inf")
         self._bad_paths: set[str] = set()  # paths already logged as unreadable
         self._rollup_key: tuple | None = None
         self._rollup_cache: dict | None = None
@@ -405,24 +409,31 @@ class UsageCollector(BaseCollector):
 
         return {"usage": usage_data, "_inserted": inserted}
 
+    def _monotonic(self) -> float:
+        return time.monotonic()
+
     def _rollup_and_update_ctx(self) -> dict:
         if self.store is None:
             return self._compute_rollups()
+        # The session map feeds the agent cards: rebuild it every tick (its
+        # queries are bounded to today and the recent window).
+        self._update_ctx_session_map()
         now = self._now()
         day = local_day_start_utc_iso(now, self._tz_name())
         key = (self.store.change_count(), day, now.strftime("%Y%m%d%H%M"))
-        if self._rollup_cache is not None and key != self._rollup_key:
+        if self._rollup_cache is not None:
+            if key == self._rollup_key:
+                return self._rollup_cache
             # Something changed. On a live fleet new rows land every tick, so
-            # rebuild at most once per rollup_interval_s and publish the last
-            # result between rebuilds -- except when the local day rolled over.
-            fresh = (now - self._rollup_at).total_seconds() < self.rollup_interval_s
+            # rebuild the full-table rollups at most once per
+            # rollup_interval_s (monotonic: a clock step must not freeze
+            # them) and publish the last result between rebuilds, except when
+            # the local day rolled over.
+            fresh = self._monotonic() - self._rollup_at < self.rollup_interval_s
             if fresh and day == self._rollup_key[1]:
                 return self._rollup_cache
-        elif self._rollup_cache is not None:
-            return self._rollup_cache
         usage_data = self._compute_rollups()
-        self._update_ctx_session_map()
-        self._rollup_key, self._rollup_cache, self._rollup_at = key, usage_data, now
+        self._rollup_key, self._rollup_cache, self._rollup_at = key, usage_data, self._monotonic()
         return usage_data
 
     def _ingest(self) -> int:
@@ -741,7 +752,8 @@ class UsageCollector(BaseCollector):
             for r in self.store.usage_category_by_session(today_start)
         }
 
-        last_activity_rows = self.store.usage_last_activity_by_session()
+        since_recent = (now - timedelta(hours=_SESSION_RECENT_H)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        last_activity_rows = self.store.usage_last_activity_by_session(since_recent)
         sidechain_rows = self.store.usage_sidechain_recent_counts(since_5m)
         sidechain_by_session = {r["session_id"]: r["n"] for r in sidechain_rows}
 

@@ -972,14 +972,19 @@ class Store:
                 "SELECT host, model, MIN(day) AS first_ts FROM remote_kimi_usage_buckets GROUP BY host, model"
             ).fetchall()
 
-    def usage_last_activity_by_session(self) -> list[sqlite3.Row]:
+    def usage_last_activity_by_session(self, since_iso: str | None = None) -> list[sqlite3.Row]:
+        """Newest main-session row per session. `since_iso` bounds the scan to
+        the ts index range, so a session idle since before it is absent."""
+        where = "AND ts >= ?" if since_iso else ""
+        params = (since_iso,) if since_iso else ()
         with self._lock:
             return self._conn.execute(
-                """SELECT session_id, model, ts FROM (
+                f"""SELECT session_id, model, ts FROM (
                        SELECT session_id, model, ts,
                               ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ts DESC) AS rn
-                       FROM usage_events WHERE session_id IS NOT NULL AND is_sidechain = 0
-                   ) WHERE rn = 1"""
+                       FROM usage_events WHERE session_id IS NOT NULL AND is_sidechain = 0 {where}
+                   ) WHERE rn = 1""",  # where is a fixed fragment, never caller text
+                params,
             ).fetchall()
 
     def usage_sidechain_recent_counts(self, since_iso: str) -> list[sqlite3.Row]:
