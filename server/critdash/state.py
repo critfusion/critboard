@@ -11,6 +11,16 @@ from datetime import UTC, datetime
 from typing import Any
 
 
+def _canon(item: Any) -> str:
+    """One item as compact JSON with sorted keys. web/js/delta.js builds the
+    same string, so both ends can hash a list and compare."""
+    return json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def list_digest(canon: list[str]) -> str:
+    return f"{zlib.crc32(chr(10).join(canon).encode('utf-8')):08x}"
+
+
 def now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
@@ -116,6 +126,10 @@ class SnapshotStore:
         # a gap; the resync event carries it, so a client that is current
         # needs no full snapshot.
         self.seq = 0
+        # Top-level keys whose id-keyed list is sent as a delta: key -> sub key.
+        self._delta_lists = {"beads": "items"}
+        # path -> (ids in order, {id: canonical JSON}) of the list clients hold
+        self._lists: dict[str, tuple[list[str], dict[str, str]]] = {}
 
     def close(self) -> None:
         """Server is shutting down: wake every SSE stream so it ends. An open
@@ -186,7 +200,73 @@ class SnapshotStore:
         self.snapshot[key] = value
         self.touch()
         if publish:
-            self._publish_patch(key, value)
+            list_key = self._delta_lists.get(key)
+            if list_key is not None and isinstance(value, dict) and isinstance(value.get(list_key), list):
+                self._publish_split(key, value, list_key)
+            else:
+                self._publish_patch(key, value)
+
+    def _publish_split(self, key: str, value: dict, list_key: str) -> None:
+        """Publish `value` (a dict holding one big id-keyed list) as ONE patch:
+        each small sub key as a normal path, the list as a delta when that is
+        smaller than the whole list. One seq number covers all of it, so a
+        client never holds a mix of old and new."""
+        paths: dict[str, Any] = {}
+        hashes: dict[str, int] = {}
+        for sub, v in value.items():
+            if sub == list_key:
+                continue
+            path = f"{key}.{sub}"
+            digest = hash(json.dumps(v))
+            if self._published.get(path) != digest:
+                paths[path] = v
+                hashes[path] = digest
+        list_path = f"{key}.{list_key}"
+        items = value[list_key]
+        ids = [str(i.get("id")) for i in items]
+        canon = {str(i.get("id")): _canon(i) for i in items}
+        prev = self._lists.get(list_path)
+        deltas: dict[str, Any] = {}
+        if len(canon) != len(ids):  # duplicate ids: no delta is possible, send whole when it changed
+            self._lists.pop(list_path, None)
+            digest = hash(json.dumps(items))
+            if self._published.get(list_path) != digest:
+                paths[list_path] = items
+                hashes[list_path] = digest
+        elif prev is None:
+            paths[list_path] = items
+            self._lists[list_path] = (ids, canon)
+        elif ids != prev[0] or canon != prev[1]:
+            delta = self._item_delta(prev, ids, canon, items)
+            if len(json.dumps(delta)) < len(json.dumps(items)):
+                deltas[list_path] = delta
+            else:
+                paths[list_path] = items
+            self._lists[list_path] = (ids, canon)
+        if not paths and not deltas:
+            return
+        self._published.update(hashes)
+        self.seq += 1
+        msg: dict[str, Any] = {"paths": paths, "seq": self.seq}
+        if deltas:
+            msg["deltas"] = deltas
+        self._publish("patch", msg)
+
+    @staticmethod
+    def _item_delta(prev, ids: list[str], canon: dict[str, str], items: list) -> dict:
+        old_ids, old_canon = prev
+        by_id = {str(i.get("id")): i for i in items}
+        upsert = [by_id[i] for i in ids if old_canon.get(i) != canon[i]]
+        remove = [i for i in old_ids if i not in canon]
+        # The client keeps its old order, minus removals, and appends new ids.
+        expected = [i for i in old_ids if i in canon] + [i for i in ids if i not in old_canon]
+        delta: dict[str, Any] = {"upsert": upsert, "remove": remove}
+        if expected != ids:
+            delta["order"] = ids
+        return delta
+
+    def list_digests(self) -> dict[str, str]:
+        return {p: list_digest([canon[i] for i in ids]) for p, (ids, canon) in self._lists.items()}
 
     def update_nested(self, top_key: str, sub_key: str, value: Any, publish: bool = True) -> None:
         """Replace snapshot[top_key][sub_key] (e.g. usage.burn) and emit a
@@ -234,7 +314,7 @@ class SnapshotStore:
         whose patch counter and aux hash match it keeps its state and
         re-renders (widgets retry failed fetches on that). Any other client
         fetches /api/snapshot. The full body is sent only on connect."""
-        self._publish("resync", {"seq": self.seq, "aux": self.aux_rev()})
+        self._publish("resync", {"seq": self.seq, "aux": self.aux_rev(), "lists": self.list_digests()})
 
     def publish_ping(self) -> None:
         self._publish("ping", {})

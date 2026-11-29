@@ -1,5 +1,7 @@
 """SnapshotStore sends a patch only when a path's content changed."""
 
+import json
+
 from critdash.state import SnapshotStore
 
 
@@ -58,7 +60,7 @@ def test_resync_is_a_small_event_not_the_full_body():
     snap.publish_resync()
     [(event, data)] = _drain(q)
     assert event == "resync"
-    assert set(data) == {"seq", "aux"}
+    assert set(data) == {"seq", "aux", "lists"}
     assert data["seq"] == 1
 
 
@@ -98,3 +100,170 @@ def test_a_lagging_subscriber_is_ended_not_left_open_and_silent():
     assert slow not in snap._subscribers and fast in snap._subscribers
     assert slow.get_nowait() == CLOSE_FRAME
     assert slow.empty()
+
+
+# -- id-keyed list deltas (beads.items) -------------------------------------
+
+
+def _bead(i, **kw):
+    return {"id": f"b{i:04d}", "title": f"bead number {i} with a title of some length", "status": "open",
+            "labels": ["x"], "repo": "demo", **kw}
+
+
+def _beads(n, changes=None):
+    changes = changes or {}
+    items = [_bead(i, **changes.get(i, {})) for i in range(n)]
+    return {"stats": {"open": n}, "items": items, "lanes": {"ready": [i["id"] for i in items]}}
+
+
+def _apply(held, msg):
+    """What the browser does with a patch: paths replace, deltas edit the list."""
+    for path, value in msg["paths"].items():
+        root, _, sub = path.partition(".")
+        held.setdefault(root, {})[sub] = value
+    for path, d in msg.get("deltas", {}).items():
+        root, _, sub = path.partition(".")
+        items = [i for i in held[root][sub] if i["id"] not in set(d["remove"])]
+        pos = {i["id"]: n for n, i in enumerate(items)}
+        for u in d["upsert"]:
+            if u["id"] in pos:
+                items[pos[u["id"]]] = u
+            else:
+                pos[u["id"]] = len(items)
+                items.append(u)
+        if "order" in d:
+            by = {i["id"]: i for i in items}
+            items = [by[i] for i in d["order"]]
+        held[root][sub] = items
+
+
+def _patches(q):
+    return [d for _e, d in _drain(q)]
+
+
+def test_first_beads_publish_sends_each_part_whole():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_path("beads", _beads(50))
+    [msg] = _patches(q)
+    assert set(msg["paths"]) == {"beads.stats", "beads.items", "beads.lanes"}
+    assert "deltas" not in msg
+
+
+def test_one_changed_bead_sends_a_delta_and_the_client_list_equals_the_full_list():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    held = {}
+    snap.update_path("beads", _beads(300))
+    _apply(held, _patches(q)[0])
+    new = _beads(300, {7: {"labels": ["x", "y"], "repo": "other"}})
+    snap.update_path("beads", new)
+    [msg] = _patches(q)
+    assert msg["paths"] == {}  # stats and lanes did not change
+    assert msg["deltas"]["beads.items"]["upsert"] == [new["items"][7]]
+    assert msg["deltas"]["beads.items"]["remove"] == []
+    assert "order" not in msg["deltas"]["beads.items"]
+    assert len(json.dumps(msg)) < len(json.dumps(new["items"])) / 20
+    _apply(held, msg)
+    assert held["beads"]["items"] == new["items"]
+
+
+def test_added_and_removed_beads_are_a_delta_and_order_is_kept():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    held = {}
+    snap.update_path("beads", _beads(300))
+    _apply(held, _patches(q)[0])
+    base = _beads(300)["items"]
+    new_items = [i for n, i in enumerate(base) if n not in (3, 100)] + [_bead(900), _bead(901)]
+    snap.update_path("beads", {**_beads(300), "items": new_items})
+    [msg] = _patches(q)
+    d = msg["deltas"]["beads.items"]
+    assert d["remove"] == ["b0003", "b0100"]
+    assert [u["id"] for u in d["upsert"]] == ["b0900", "b0901"]
+    assert "order" not in d  # new ones went to the end, the rest kept their places
+    _apply(held, msg)
+    assert held["beads"]["items"] == new_items
+
+
+def test_a_new_bead_inserted_in_the_middle_sends_the_order():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    held = {}
+    snap.update_path("beads", _beads(300))
+    _apply(held, _patches(q)[0])
+    items = _beads(300)["items"]
+    new_items = items[:10] + [_bead(950)] + items[10:]
+    snap.update_path("beads", {**_beads(300), "items": new_items})
+    [msg] = _patches(q)
+    assert msg["deltas"]["beads.items"]["order"] == [i["id"] for i in new_items]
+    _apply(held, msg)
+    assert held["beads"]["items"] == new_items
+
+
+def test_a_reordered_list_with_no_content_change_is_still_published():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    held = {}
+    snap.update_path("beads", _beads(300))
+    _apply(held, _patches(q)[0])
+    items = _beads(300)["items"]
+    swapped = [items[1], items[0], *items[2:]]
+    snap.update_path("beads", {**_beads(300), "items": swapped})
+    [msg] = _patches(q)
+    _apply(held, msg)
+    assert held["beads"]["items"] == swapped
+
+
+def test_unchanged_beads_send_nothing_and_stats_alone_is_a_plain_path_patch():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_path("beads", _beads(50))
+    _drain(q)
+    snap.update_path("beads", _beads(50))
+    assert _drain(q) == []
+    changed = _beads(50)
+    changed["stats"] = {"open": 49}
+    snap.update_path("beads", changed)
+    [msg] = _patches(q)
+    assert msg["paths"] == {"beads.stats": {"open": 49}} and "deltas" not in msg
+
+
+def test_a_delta_that_is_not_smaller_than_the_list_sends_the_whole_list():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_path("beads", _beads(3))
+    _drain(q)
+    new = _beads(3, {0: {"status": "closed"}, 1: {"status": "closed"}, 2: {"status": "closed"}})
+    snap.update_path("beads", new)
+    [msg] = _patches(q)
+    assert msg["paths"]["beads.items"] == new["items"] and "deltas" not in msg
+
+
+def test_resync_carries_a_digest_of_the_list_clients_hold():
+    from critdash.state import _canon, list_digest
+
+    snap = SnapshotStore(host="h")
+    snap.update_path("beads", _beads(40))
+    q = snap.subscribe()
+    snap.publish_resync()
+    [data] = _patches(q)
+    want = list_digest([_canon(i) for i in _beads(40)["items"]])
+    assert data["lists"] == {"beads.items": want}
+    snap.update_path("beads", _beads(40, {5: {"repo": "moved"}}))
+    _drain(q)
+    snap.publish_resync()
+    [after] = _patches(q)
+    assert after["lists"]["beads.items"] != want
+
+
+def test_duplicate_ids_fall_back_to_whole_list_patches():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    dup = {"stats": {}, "lanes": {}, "items": [_bead(1), _bead(1)]}
+    snap.update_path("beads", dup)
+    snap.update_path("beads", dup)
+    assert len(_drain(q)) == 1
+    snap.update_path("beads", {**dup, "items": [_bead(1), _bead(1, title="x")]})
+    [(_e, msg)] = _drain(q)
+    assert "beads.items" in msg["paths"]
