@@ -81,3 +81,20 @@ def test_resync_matches_the_snapshot_body_until_settings_or_version_change():
     snap.publish_resync()
     [(_e, after_version)] = _drain(q)
     assert after_version["aux"] != changed["aux"]
+
+
+def test_a_lagging_subscriber_is_ended_not_left_open_and_silent():
+    # Its queue is full: the store drops it. The stream must end (the browser
+    # then reconnects and gets a full snapshot) instead of idling forever.
+    from critdash.state import CLOSE_FRAME
+
+    snap = SnapshotStore(host="h")
+    slow = snap.subscribe()
+    fast = snap.subscribe()
+    for i in range(slow.maxsize):
+        snap.update_path("k", i)
+        fast.get_nowait()  # the fast client keeps up
+    snap.update_path("k", "overflow")
+    assert slow not in snap._subscribers and fast in snap._subscribers
+    assert slow.get_nowait() == CLOSE_FRAME
+    assert slow.empty()

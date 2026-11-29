@@ -122,9 +122,15 @@ class SnapshotStore:
         stream keeps uvicorn from finishing its own shutdown."""
         self.closed = True
         for q in self._subscribers:
-            while q.full():
-                q.get_nowait()  # a lagging client loses a frame, not its wake-up
-            q.put_nowait(CLOSE_FRAME)
+            self._end_stream(q)
+
+    @staticmethod
+    def _end_stream(q: asyncio.Queue) -> None:
+        """Make the stream that reads `q` end after the frames it holds. A
+        full queue loses its newest wait for room, not the wake-up."""
+        while q.full():
+            q.get_nowait()
+        q.put_nowait(CLOSE_FRAME)
 
     def set_settings_provider(self, provider: Callable[[], dict]) -> None:
         """Register the callable main.py uses to compute the "settings"
@@ -149,7 +155,13 @@ class SnapshotStore:
             except asyncio.QueueFull:
                 dead.append(q)
         for q in dead:
+            # A client that cannot keep up is dropped. End its stream too:
+            # left open it would get no more frames and never recover. The
+            # browser reconnects and gets a full snapshot.
             self._subscribers.discard(q)
+            while not q.empty():
+                q.get_nowait()
+            q.put_nowait(CLOSE_FRAME)
 
     def _publish_patch(self, path: str, value: Any) -> None:
         digest = hash(json.dumps(value))
