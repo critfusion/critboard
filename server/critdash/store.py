@@ -483,8 +483,15 @@ class Store:
                        OR mtime IS NOT excluded.mtime"""
 
     def set_offset(self, path: str, inode: int, offset: int, mtime: float) -> None:
-        # The WHERE makes an unchanged row a no-op, so no WAL frame is written.
         with self._lock:
+            # A SELECT opens no transaction: an unchanged row costs no
+            # BEGIN/COMMIT at all (kimi and provider_usage call this for every
+            # file on every tick).
+            row = self._conn.execute(
+                "SELECT inode, offset, mtime FROM file_offsets WHERE path = ?", (path,)
+            ).fetchone()
+            if row is not None and tuple(row) == (inode, offset, mtime):
+                return
             self._conn.execute(self._OFFSET_UPSERT, (path, inode, offset, mtime))
             self._conn.commit()
 

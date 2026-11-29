@@ -1241,8 +1241,12 @@ async def test_a_failure_after_a_mid_file_flush_resumes_without_loss_or_duplicat
 def test_set_offset_with_unchanged_values_writes_nothing(tmp_store):
     tmp_store.set_offset("/p", 7, 100, 1.5)
     before = tmp_store._conn.total_changes
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
     tmp_store.set_offset("/p", 7, 100, 1.5)
     assert tmp_store._conn.total_changes == before
+    assert not [q for q in seen if q.split(None, 1)[0].upper() in ("BEGIN", "COMMIT", "INSERT")]
+    tmp_store._conn.set_trace_callback(None)
     tmp_store.set_offset("/p", 7, 120, 1.5)  # a real change still lands
     assert tmp_store.get_offset("/p") == (7, 120, 1.5)
 
