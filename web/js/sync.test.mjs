@@ -50,6 +50,18 @@ test("a gap asks for a snapshot, holds later patches, replays the newer ones", (
   assert.deepEqual(held.map((m) => s.patch(m)), ["skip", "apply"]);
 });
 
+test("after diverged(), a blocked fetch leaves seq stale so the next event fetches", () => {
+  const s = createSync();
+  s.snapshot({ seq: 5, aux: "a" });
+  assert.equal(s.patch({ seq: 6 }), "apply"); // seq moves before applyPatch says it did not fit
+  s.diverged();
+  assert.equal(s.patch({ seq: 7 }), "hold");
+  s.fetchFailed(); // the refetch was blocked by backoff
+  assert.equal(s.resync({ seq: 6, aux: "a" }), "fetch"); // not "match": patch 6 was lost
+  s.fetchFailed();
+  assert.equal(s.patch({ seq: 7 }), "fetch");
+});
+
 test("a failed fetch lets the next resync try again", () => {
   const s = createSync();
   s.snapshot({ seq: 5, aux: "a" });
