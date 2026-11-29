@@ -38,6 +38,8 @@ test("a delta that does not fit gives null, never a wrong list", () => {
   assert.equal(applyItemsDelta([b("a")], { upsert: [], remove: [], order: ["a", "q"] }), null); // unknown id in order
   assert.equal(applyItemsDelta([b("a"), b("b")], { upsert: [], remove: [], order: ["a"] }), null); // wrong length
   assert.equal(applyItemsDelta([b("a")], { remove: [] }), null); // malformed
+  // right length, but the order names an id the list does not hold
+  assert.equal(applyItemsDelta([b("a"), b("b")], { upsert: [], remove: [], order: ["a", "q"] }), null);
 });
 
 test("the input list is not changed", () => {
