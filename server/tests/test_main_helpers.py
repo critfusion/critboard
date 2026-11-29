@@ -637,6 +637,42 @@ def test_snapshot_carries_sync_fields_and_is_gzipped_when_asked(isolated_app):
     assert "content-encoding" not in plain.headers
 
 
+@pytest.mark.asyncio
+async def test_event_stream_is_never_gzipped(isolated_app):
+    """GZipMiddleware would buffer SSE frames. Drive the ASGI app by hand (an
+    HTTP client waits for the end of a stream that has none)."""
+    import asyncio
+
+    app = isolated_app.app
+    sent: list[dict] = []
+    first_chunk = asyncio.Event()
+
+    async def receive():
+        await first_chunk.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(msg):
+        sent.append(msg)
+        if msg["type"] == "http.response.body" and msg.get("body"):
+            first_chunk.set()
+
+    scope = {
+        "type": "http", "method": "GET", "path": "/api/stream", "raw_path": b"/api/stream",
+        "query_string": b"", "headers": [(b"accept-encoding", b"gzip")], "scheme": "http",
+        "http_version": "1.1", "root_path": "", "server": ("t", 80), "client": ("c", 1),
+    }
+    task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(first_chunk.wait(), 10)
+    app.state.snap.close()
+    await asyncio.wait_for(task, 10)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    headers = {k.lower(): v for k, v in start["headers"]}
+    assert headers[b"content-type"].startswith(b"text/event-stream")
+    assert b"content-encoding" not in headers
+    first = next(m["body"] for m in sent if m["type"] == "http.response.body" and m.get("body"))
+    assert first.startswith(b"event: snapshot")  # plain text, not gzip bytes
+
+
 def test_snapshot_settings_timezone_reflects_saved_layout(isolated_app):
     doc = {
         "version": 1, "grid": {"columns": 12, "row_height": 80, "gap": 14},
