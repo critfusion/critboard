@@ -9,10 +9,13 @@ import pytest
 from critdash.state import SnapshotStore, _canon, list_digest
 
 WEB = Path(__file__).resolve().parents[2] / "web"
-PATHS = ("worktrees", "usage.by_agent", "usage.by_project")
+PATHS = ("worktrees", "usage.by_agent", "usage.by_project", "agents")
 
 
 def rows(path, n=40):
+    if path == "agents":
+        return [{"host": "node-a", "id": None, "pane": f"p{i}", "status": "idle",
+                 "title": "a session with enough detail to make deltas smaller"} for i in range(n)]
     if path == "worktrees":
         return [{"host": "node-a", "path": f"/repos/demo-{i}", "dirty": 0,
                  "last_commit_msg": "a commit with enough detail to make deltas smaller"} for i in range(n)]
@@ -65,7 +68,10 @@ def test_one_changed_row_is_a_delta_and_round_trips(path):
     take(q)
     held = copy.deepcopy(snap.snapshot)
     after = copy.deepcopy(before)
-    after[3]["dirty" if path == "worktrees" else "total"] = 9
+    if path == "agents":
+        after[3]["status"] = "working"
+    else:
+        after[3]["dirty" if path == "worktrees" else "total"] = 9
     publish(snap, path, after)
     msg = take(q)
     assert msg["paths"] == {}
@@ -83,7 +89,7 @@ def test_composite_remove_and_order_round_trip(path):
     q = snap.subscribe()
     before = rows(path)
     # Delimiters and non-ASCII must not collide; the same path on two hosts differs.
-    field = "host" if path == "worktrees" else "window"
+    field = "host" if path in ("worktrees", "agents") else "window"
     before[0][field] = 'a,"é😀'
     before[1] = {**before[0], field: 'a,"é😀-other'}
     publish(snap, path, before)
@@ -131,7 +137,7 @@ def test_large_delta_falls_back_to_whole_list(path):
 def test_multiple_lists_and_sibling_patch_keep_resync_digests():
     snap = SnapshotStore("h")
     q = snap.subscribe()
-    usage = {p.split(".")[1]: rows(p) for p in PATHS[1:]}
+    usage = {p.split(".")[1]: rows(p) for p in PATHS[1:3]}
     snap.update_path("usage", {**usage, "burn": 1})
     take(q)
     held = copy.deepcopy(snap.snapshot)
@@ -140,12 +146,12 @@ def test_multiple_lists_and_sibling_patch_keep_resync_digests():
     snap.update_path("usage", {**changed, "burn": 2})
     msg = take(q)
     assert msg["paths"] == {"usage.burn": 2}
-    assert set(msg["deltas"]) == set(PATHS[1:])
-    out = node({"data": held, "patch": msg, "paths": PATHS[1:]})
+    assert set(msg["deltas"]) == set(PATHS[1:3])
+    out = node({"data": held, "patch": msg, "paths": PATHS[1:3]})
     assert out["ok"] and out["digests"] == snap.list_digests()
     snap.update_nested("usage", "burn", 3)
     take(q)
-    assert set(snap.list_digests()) == set(PATHS[1:])
+    assert set(snap.list_digests()) == set(PATHS[1:3])
     snap.publish_resync()
     assert q.get_nowait()[1]["lists"] == out["digests"]
 

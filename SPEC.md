@@ -241,6 +241,7 @@ Notes on real shapes observed on this host:
   |---|---|
   | `beads.items` | The item's string `id` |
   | `worktrees` (root list) | JSON string of `[host, path]`; missing host is `""` |
+  | `agents` (root list) | JSON string of `[host, id, pane]`; missing host is `""` |
   | `usage.by_agent` | JSON string of `[agent_id, window]` |
   | `usage.by_project` | JSON string of `[project, window]` |
 
@@ -251,6 +252,8 @@ Notes on real shapes observed on this host:
   before changing any data or drawing any panel. A delta that does not fit (missing base,
   duplicate keys, unknown removal, invalid order) triggers a snapshot refetch; none of that
   patch's lists or ordinary paths are applied. Snapshot/widget data shapes stay unchanged.
+  Source health uses ordinary `sources.<collector>` paths, with unchanged collector health
+  suppressed by its hash. When a split root loses a child, a whole-root patch removes it.
 - `event: resync` — `{"seq": 12, "aux": "1a2b3c4d", "lists": {"beads.items": "5e6f7a8b", ...}}`
   every 60s. `aux` hashes settings and version. `lists` includes every held delta list, including
   root lists and duplicate-key lists sent whole. A client whose sequence, aux and every list

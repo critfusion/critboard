@@ -153,6 +153,7 @@ class SnapshotStore:
         self._delta_lists = {
             "beads": {"items": lambda i: i["id"]},
             "worktrees": {"": lambda i: _composite_key(i, "host", "path")},
+            "agents": {"": lambda i: _composite_key(i, "host", "id", "pane")},
             "usage": {
                 "by_agent": lambda i: _composite_key(i, "agent_id", "window"),
                 "by_project": lambda i: _composite_key(i, "project", "window"),
@@ -248,8 +249,16 @@ class SnapshotStore:
         keyed delta only when both sides are unique and the delta is smaller."""
         paths: dict[str, Any] = {}
         deltas: dict[str, Any] = {}
-        self._published.pop(key, None)
         parts = {"": value} if isinstance(value, list) else value
+        part_paths = {f"{key}.{sub}" if sub else key for sub in parts}
+        previous_paths = {p for p in self._published.keys() | self._lists.keys()
+                          if p.startswith(key + ".")}
+        if previous_paths - part_paths:
+            # Ordinary path patches cannot delete a child. Replace the root
+            # when its shape shrinks, so removed lists/collectors disappear.
+            self._publish_patch(key, value)
+            return
+        self._published.pop(key, None)
         for sub, items in parts.items():
             path = f"{key}.{sub}" if sub else key
             if sub not in lists or not isinstance(items, list):
@@ -321,7 +330,7 @@ class SnapshotStore:
     def update_sources(self, sources: dict) -> None:
         self.snapshot["sources"] = sources
         self.touch()
-        self._publish_patch("sources", sources)
+        self._publish_split("sources", sources, {})
 
     def full_snapshot(self) -> dict:
         self.touch()

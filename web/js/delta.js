@@ -10,6 +10,7 @@ import { get, setPath } from "./utils.js";
 // order that names an unknown id). The caller then fetches a snapshot.
 const itemKeys = {
   "beads.items": (i) => i.id,
+  agents: (i) => JSON.stringify([i.host === undefined ? "" : i.host, i.id ?? null, i.pane ?? null]),
   worktrees: (i) => JSON.stringify([i.host === undefined ? "" : i.host, i.path ?? null]),
   "usage.by_agent": (i) => JSON.stringify([i.agent_id ?? null, i.window ?? null]),
   "usage.by_project": (i) => JSON.stringify([i.project ?? null, i.window ?? null]),

@@ -110,4 +110,13 @@ test("duplicate base, duplicate order and malformed keys cannot apply", () => {
   ]) assert.equal(applyItemsDelta(list, delta), null);
 });
 
+test("agent panes without session ids remain distinct", () => {
+  const a = {host: "node-a", id: null, pane: "p1", status: "idle"};
+  const b = {...a, pane: "p2"};
+  const changed = {...b, status: "working"};
+  const data = {agents: [a, b]};
+  assert.equal(applyDeltas(data, {agents: {upsert: [changed], remove: [key("node-a", null, "p1")]}}), true);
+  assert.deepEqual(data.agents, [changed]);
+});
+
 console.log(`${passed} passed`);

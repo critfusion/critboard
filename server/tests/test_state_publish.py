@@ -376,3 +376,46 @@ def test_a_lone_surrogate_in_a_title_does_not_break_the_digest():
     snap.update_path("beads", {"stats": {}, "lanes": {}, "items": [item]})
     snap.publish_resync()  # must not raise
     assert _patches(q)[-1]["lists"]["beads.items"]
+
+
+def test_source_health_only_sends_changed_collectors():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    health = {name: {"ok": True, "last_run": "first"} for name in ("agents", "usage", "worktrees")}
+    snap.update_sources(health)
+    first = take_source_patch(q)
+    assert set(first["paths"]) == {"sources.agents", "sources.usage", "sources.worktrees"}
+    snap.update_sources(health)
+    assert q.empty()
+    health["agents"]["last_run"] = "second"
+    snap.update_sources(health)
+    assert take_source_patch(q)["paths"] == {"sources.agents": health["agents"]}
+
+
+def take_source_patch(q):
+    event, patch = q.get_nowait()
+    assert event == "patch" and q.empty()
+    return patch
+
+
+def test_split_root_removal_sends_whole_value_then_resumes_splitting():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_sources({"agents": {"ok": True}, "usage": {"ok": True}})
+    take_source_patch(q)
+    snap.update_sources({"agents": {"ok": True}})
+    assert take_source_patch(q)["paths"] == {"sources": {"agents": {"ok": True}}}
+    snap.update_sources({"agents": {"ok": False}})
+    assert take_source_patch(q)["paths"] == {"sources.agents": {"ok": False}}
+
+
+def test_split_list_removal_does_not_leave_a_stale_client_list():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_path("usage", {"by_agent": [{"agent_id": "a", "window": "today"}],
+                               "by_project": [{"project": "demo", "window": "today"}]})
+    take_source_patch(q)
+    remaining = {"by_agent": [{"agent_id": "a", "window": "today"}]}
+    snap.update_path("usage", remaining)
+    assert take_source_patch(q)["paths"] == {"usage": remaining}
+    assert "usage.by_project" not in snap.list_digests()
