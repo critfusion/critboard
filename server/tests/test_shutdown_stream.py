@@ -3,7 +3,6 @@ no traceback, and the process exits well inside systemd's stop window."""
 
 import asyncio
 import json
-import os
 import signal
 import socket
 import subprocess
