@@ -74,7 +74,7 @@ def test_sigterm_with_an_sse_client_attached_stops_fast_and_clean(tmp_path):
         # outside call, if any, has been made (and logged) before we stop.
         for _ in range(150):
             snapshot = json.load(urllib.request.urlopen(f"{base}/api/snapshot", timeout=2))
-            if (snapshot.get("update") or {}).get("enabled") is not None:
+            if "relation" in (snapshot.get("update") or {}):
                 break
             time.sleep(0.1)
         else:
