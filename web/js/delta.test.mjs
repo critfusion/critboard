@@ -71,4 +71,43 @@ test("digestsFor gives null for a path that holds no list", () => {
   assert.deepEqual(digestsFor({ beads: {} }, ["beads.items"]), { "beads.items": null });
 });
 
+const key = (...parts) => JSON.stringify(parts);
+const wt = (host, path, dirty = 0) => ({host, path, dirty});
+const agent = (agent_id, window, total = 0) => ({agent_id, window, total});
+const project = (project, window, total = 0) => ({project, window, total});
+
+test("root lists and multiple nested lists use independent composite keys", () => {
+  const data = {worktrees: [wt("a", "/repo"), wt("b", "/repo")], usage: {
+    by_agent: [agent("a", "today"), agent("a", "7d")],
+    by_project: [project("demo", "today"), project("demo", "7d")],
+  }};
+  assert.equal(applyDeltas(data, {
+    worktrees: {upsert: [wt("b", "/repo", 3)], remove: [key("a", "/repo")]},
+    "usage.by_agent": {upsert: [agent("a", "7d", 2)], remove: [key("a", "today")]},
+    "usage.by_project": {upsert: [project("demo", "today", 5)], remove: [], order: [key("demo", "7d"), key("demo", "today")]},
+  }), true);
+  assert.deepEqual(data.worktrees, [wt("b", "/repo", 3)]);
+  assert.deepEqual(data.usage.by_agent, [agent("a", "7d", 2)]);
+  assert.deepEqual(data.usage.by_project, [project("demo", "7d"), project("demo", "today", 5)]);
+});
+
+test("one invalid composite delta leaves every list untouched", () => {
+  const data = {worktrees: [wt("a", "/repo")], usage: {by_agent: [agent("a", "today")]}};
+  const before = structuredClone(data);
+  assert.equal(applyDeltas(data, {
+    worktrees: {upsert: [wt("a", "/repo", 5)], remove: []},
+    "usage.by_agent": {upsert: [], remove: [key("a", "missing")]},
+  }), false);
+  assert.deepEqual(data, before);
+});
+
+test("duplicate base, duplicate order and malformed keys cannot apply", () => {
+  for (const [list, delta] of [
+    [[b("a"), b("a")], {upsert: [b("a")], remove: []}],
+    [[b("a"), b("b")], {upsert: [], remove: [], order: ["a", "a"]}],
+    [[b("a")], {upsert: [{title: "missing id"}], remove: []}],
+    [[b("a")], {upsert: [b("b"), b("b")], remove: []}],
+  ]) assert.equal(applyItemsDelta(list, delta), null);
+});
+
 console.log(`${passed} passed`);

@@ -363,4 +363,31 @@ await test("a delta that does not fit while the fetch is backed off: the next re
   assert.deepEqual(r.data.cur.beads.items.map((i) => i.id), ["a", "n"]);
 });
 
+await test("mixed root and usage deltas render once and match every resync digest", async () => {
+  const r = rig(); r.stream.connect(); const es = r.sources[0];
+  const body = {seq: 1, aux: "a", worktrees: [{host: "a", path: "/repo", dirty: 0}, {host: "b", path: "/repo", dirty: 0}],
+    usage: {by_agent: [{agent_id: "a", window: "today", total: 0}],
+      by_project: [{project: "demo", window: "today", cost_usd: 0.0}]}};
+  es.emit("snapshot", body);
+  const changed = {host: "a", path: "/repo", dirty: 3};
+  es.emit("patch", {seq: 2, paths: {}, deltas: {
+    worktrees: {upsert: [changed], remove: []},
+    "usage.by_agent": {upsert: [{agent_id: "a", window: "today", total: 5}], remove: []},
+    "usage.by_project": {upsert: [{project: "demo", window: "today", cost_usd: 1e-6}], remove: []},
+  }});
+  assert.deepEqual(r.data.cur.worktrees, [changed, {host: "b", path: "/repo", dirty: 0}]);
+  assert.deepEqual(r.log.patches, [2]);
+  const paths = ["worktrees", "usage.by_agent", "usage.by_project"];
+  es.emit("resync", {seq: 2, aux: "a", lists: digestsFor(r.data.cur, paths)});
+  await tick(); assert.equal(r.fetches.length, 0); assert.equal(r.log.match, 1);
+  const before = structuredClone(r.data.cur);
+  es.emit("patch", {seq: 3, paths: {"usage.burn": {total: 999}}, deltas: {
+    worktrees: {upsert: [{...changed, dirty: 8}], remove: []},
+    "usage.by_agent": {upsert: [], remove: [JSON.stringify(["ghost", "today"])]},
+  }});
+  assert.deepEqual(r.data.cur, before);
+  assert.deepEqual(r.log.patches, [2]);
+  await tick(); assert.equal(r.fetches.length, 1);
+});
+
 console.log(`${passed} passed`);

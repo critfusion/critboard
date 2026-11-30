@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import struct
 import time
 import zlib
 from collections.abc import Callable
@@ -15,17 +16,28 @@ _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def _canon(item: Any) -> str:
-    """One item as compact JSON with sorted keys. web/js/delta.js builds the
-    same string, so both ends can hash a list and compare.
-
-    The two ends agree for str, int (below 2**53), bool, null, list and dict
-    with ASCII keys, which is all a bead item holds (test_bead_items_hold_only_
-    types_both_ends_canonicalize pins it). A float or a non-BMP key could
-    differ: the digest then mismatches and the client fetches a snapshot, which
-    is safe but costs bandwidth. A lone surrogate in a string is written as
-    \\udXXX, as JSON.stringify does, so it cannot break the UTF-8 encode."""
-    text = json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Digest encoding shared with delta.js: sorted JSON, with numbers as
+    # plus big-endian IEEE-754 binary64 hex. This avoids Python/JS decimal
+    formatting differences (including 0.0, exponents and negative zero).
+    Object keys sort by UTF-16 code units, like JavaScript. Wire JSON is
+    unchanged; this encoding is only for comparison and resync digests."""
+    if isinstance(item, bool) or item is None:
+        return json.dumps(item)
+    if isinstance(item, (int, float)):
+        return "#" + struct.pack(">d", float(item) if item else 0.0).hex()
+    if isinstance(item, list):
+        return "[" + ",".join(_canon(v) for v in item) + "]"
+    if isinstance(item, dict):
+        keys = sorted(item, key=lambda k: k.encode("utf-16-be", errors="surrogatepass"))
+        return "{" + ",".join(_canon(k) + ":" + _canon(item[k]) for k in keys) + "}"
+    text = json.dumps(item, ensure_ascii=False)
     return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
+def _composite_key(item: dict, *fields: str) -> str:
+    # A JSON array is unambiguous even when a field contains a separator.
+    values = [item.get(f, "" if f == "host" else None) for f in fields]
+    return json.dumps(values, ensure_ascii=False, separators=(",", ":"))
 
 
 def list_digest(canon: list[str]) -> str:
@@ -137,8 +149,15 @@ class SnapshotStore:
         # a gap; the resync event carries it, so a client that is current
         # needs no full snapshot.
         self.seq = 0
-        # Top-level keys whose id-keyed list is sent as a delta: key -> sub key.
-        self._delta_lists = {"beads": "items"}
+        # Root -> {subkey (empty for a root list): wire-key function}.
+        self._delta_lists = {
+            "beads": {"items": lambda i: i["id"]},
+            "worktrees": {"": lambda i: _composite_key(i, "host", "path")},
+            "usage": {
+                "by_agent": lambda i: _composite_key(i, "agent_id", "window"),
+                "by_project": lambda i: _composite_key(i, "project", "window"),
+            },
+        }
         # path -> (ids in order, canonical JSON per item) of the list clients hold
         self._lists: dict[str, tuple[list[str], list[str]]] = {}
 
@@ -197,10 +216,10 @@ class SnapshotStore:
         root = path.split(".")[0]
         for other in [k for k in self._published if k.split(".")[0] == root]:
             del self._published[other]
-        # a whole-value patch also replaces any list held under that root. A
-        # patch to a sibling path clears it too: the next split sends the
-        # whole list, which is safe, only a little larger.
-        for other in [k for k in self._lists if k.split(".")[0] == root]:
+        # Only overlapping paths invalidate a list; a sibling (usage.burn)
+        # leaves the held lists and their resync digests intact.
+        for other in [k for k in self._lists
+                      if k == path or k.startswith(path + ".") or path.startswith(k + ".")]:
             del self._lists[other]
         self._published[path] = digest
         self.seq += 1
@@ -216,53 +235,48 @@ class SnapshotStore:
         self.snapshot[key] = value
         self.touch()
         if publish:
-            list_key = self._delta_lists.get(key)
-            if list_key is not None and isinstance(value, dict) and isinstance(value.get(list_key), list):
-                self._publish_split(key, value, list_key)
+            lists = self._delta_lists.get(key, {})
+            if ("" in lists and isinstance(value, list)) or (
+                isinstance(value, dict) and any(isinstance(value.get(sub), list) for sub in lists)
+            ):
+                self._publish_split(key, value, lists)
             else:
                 self._publish_patch(key, value)
 
-    def _publish_split(self, key: str, value: dict, list_key: str) -> None:
-        """Publish `value` (a dict holding one big id-keyed list) as ONE patch:
-        each small sub key as a normal path, the list as a delta when that is
-        smaller than the whole list. One seq number covers all of it, so a
-        client never holds a mix of old and new."""
+    def _publish_split(self, key: str, value: Any, lists: dict[str, Callable]) -> None:
+        """One atomic patch: small siblings as paths, each large list as a
+        keyed delta only when both sides are unique and the delta is smaller."""
         paths: dict[str, Any] = {}
-        hashes: dict[str, int] = {}
-        for sub, v in value.items():
-            if sub == list_key:
-                continue
-            path = f"{key}.{sub}"
-            digest = hash(json.dumps(v))
-            if self._published.get(path) != digest:
-                paths[path] = v
-                hashes[path] = digest
-        list_path = f"{key}.{list_key}"
-        # _lists tracks the list now; a whole-value hash of `key` or of the
-        # list alone would call a later whole-value patch "unchanged" while
-        # clients hold the list
-        self._published.pop(key, None)
-        self._published.pop(list_path, None)
-        items = value[list_key]
-        ids = [str(i.get("id")) for i in items]
-        canon = [_canon(i) for i in items]
-        prev = self._lists.get(list_path)  # (ids, canon) of what clients hold
         deltas: dict[str, Any] = {}
-        if prev != (ids, canon):
-            # A delta is keyed by id: it needs unique ids on both sides. With
-            # a duplicate id the whole list goes out.
+        self._published.pop(key, None)
+        parts = {"": value} if isinstance(value, list) else value
+        for sub, items in parts.items():
+            path = f"{key}.{sub}" if sub else key
+            if sub not in lists or not isinstance(items, list):
+                digest = hash(json.dumps(items))
+                if path in self._lists or self._published.get(path) != digest:
+                    paths[path] = items
+                self._lists.pop(path, None)
+                self._published[path] = digest
+                continue
+            self._published.pop(path, None)
+            key_fn = lists[sub]
+            ids = [key_fn(i) for i in items]
+            canon = [_canon(i) for i in items]
+            prev = self._lists.get(path)
+            if prev == (ids, canon):
+                continue
             if prev is not None and len(set(ids)) == len(ids) and len(set(prev[0])) == len(prev[0]):
                 delta = self._item_delta(prev, ids, canon, items)
                 if len(json.dumps(delta)) < len(json.dumps(items)):
-                    deltas[list_path] = delta
+                    deltas[path] = delta
                 else:
-                    paths[list_path] = items
+                    paths[path] = items
             else:
-                paths[list_path] = items
-            self._lists[list_path] = (ids, canon)
+                paths[path] = items
+            self._lists[path] = (ids, canon)
         if not paths and not deltas:
             return
-        self._published.update(hashes)
         self.seq += 1
         msg: dict[str, Any] = {"paths": paths, "seq": self.seq}
         if deltas:

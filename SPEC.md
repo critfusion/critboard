@@ -232,14 +232,36 @@ Notes on real shapes observed on this host:
 - `event: patch`   — `{"paths": {"agents": [...], "usage.burn": {...}}, "seq": 12}` — a shallow
   map of dotted top-level keys to their new value. Client merges by replacing at that path.
   `seq` counts patches. A client that sees a gap fetches `GET /api/snapshot`.
-  A patch may also carry `"deltas": {"beads.items": {"upsert": [items], "remove": [ids],
-  "order": [ids]}}` for a big id-keyed list: replace or append each upserted item by `id`, drop
-  the removed ids, and reorder only when `order` is present. A delta that does not fit the list
-  the client holds (no list, an unknown removed id) must not be applied: fetch `GET /api/snapshot`.
-- `event: resync`  — `{"seq": 12, "aux": "1a2b3c4d", "lists": {"beads.items": "5e6f7a8b"}}` every 60s.
-  `aux` hashes the settings block and the version. `lists` holds a CRC32 of each delta list (items as
-  compact JSON with sorted keys, joined by newlines). A client whose `seq`, `aux` and list digests match
-  keeps its state and re-renders; any other client fetches `GET /api/snapshot`.
+  A patch may also carry `"deltas": {"beads.items": {"upsert": [items], "remove": [keys],
+  "order": [keys]}}`. Each list uses the wire key below to replace or append upserts, drop
+  removals, and reorder only when `order` is present. Keys are strings; composite keys are
+  compact JSON arrays (no spaces, Unicode unescaped), never delimiter-joined strings.
+
+  | List path | Wire key |
+  |---|---|
+  | `beads.items` | The item's string `id` |
+  | `worktrees` (root list) | JSON string of `[host, path]`; missing host is `""` |
+  | `usage.by_agent` | JSON string of `[agent_id, window]` |
+  | `usage.by_project` | JSON string of `[project, window]` |
+
+  Missing composite fields other than host encode as `null`. Both the old and new list must
+  have unique keys, and a delta must be smaller than the whole list; otherwise the server sends
+  the whole list through `paths`. Unchanged lists send nothing. Several list deltas and changed
+  scalar siblings share one patch and one sequence number. The client validates every delta
+  before changing any data or drawing any panel. A delta that does not fit (missing base,
+  duplicate keys, unknown removal, invalid order) triggers a snapshot refetch; none of that
+  patch's lists or ordinary paths are applied. Snapshot/widget data shapes stay unchanged.
+- `event: resync` — `{"seq": 12, "aux": "1a2b3c4d", "lists": {"beads.items": "5e6f7a8b", ...}}`
+  every 60s. `aux` hashes settings and version. `lists` includes every held delta list, including
+  root lists and duplicate-key lists sent whole. A client whose sequence, aux and every list
+  digest match keeps its state and re-renders; otherwise it fetches `GET /api/snapshot`.
+  Digests are CRC32 (eight lowercase hex digits) of UTF-8 canonical items joined by newlines,
+  preserving list order. Canonical items use compact JSON syntax, object keys sorted by UTF-16
+  code units, and unescaped Unicode except lone surrogates. Numeric tokens use `#` followed by
+  16 lowercase hex digits of the big-endian IEEE-754 binary64 value; negative zero becomes
+  positive zero. This digest-only encoding makes integers, fractional costs and exponent forms
+  agree in Python and JavaScript. Actual snapshot and patch JSON numbers are unchanged.
+
 - `event: ping`    — `{}` every 15s so proxies keep the connection open.
 
 ### Other endpoints
