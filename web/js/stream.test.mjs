@@ -231,6 +231,7 @@ await test("a delta with no base list (or a removed id we never had) fetches onc
   es.emit("patch", { seq: 2, paths: {}, deltas: { "beads.items": { upsert: [], remove: ["ghost"] } } });
   es.emit("patch", { seq: 3, paths: {}, deltas: { "beads.items": { upsert: [bead("z")], remove: [] } } }); // held
   assert.deepEqual(r.data.cur.beads.items, [bead("a")]); // not changed by the bad delta
+  assert.deepEqual(r.log.patches, []); // seq 2 did not fit: its paths are not applied
   await tick(); await tick();
   assert.equal(r.fetches.length, 1);
   assert.deepEqual(r.data.cur.beads.items, [bead("a"), bead("z")]); // the fetched list
@@ -349,6 +350,7 @@ await test("a delta that does not fit while the fetch is backed off: the next re
   es.emit("patch", { seq: 2, paths: { "beads.stats": { open: 9 } }, deltas: { "beads.items": { upsert: [], remove: ["ghost"] } } });
   await tick(); await tick();
   assert.equal(r.fetches.length, 1);
+  assert.deepEqual(r.log.patches, []); // the patch that did not fit is not applied
   es.emit("resync", { seq: 2, aux: "a" }); // backed off: no fetch yet, and it must not count as a match
   await tick(); await tick();
   assert.equal(r.fetches.length, 1);
