@@ -197,6 +197,11 @@ class SnapshotStore:
         root = path.split(".")[0]
         for other in [k for k in self._published if k.split(".")[0] == root]:
             del self._published[other]
+        # a whole-value patch also replaces any list held under that root. A
+        # patch to a sibling path clears it too: the next split sends the
+        # whole list, which is safe, only a little larger.
+        for other in [k for k in self._lists if k.split(".")[0] == root]:
+            del self._lists[other]
         self._published[path] = digest
         self.seq += 1
         self._publish("patch", {"paths": {path: value}, "seq": self.seq})
@@ -233,6 +238,11 @@ class SnapshotStore:
                 paths[path] = v
                 hashes[path] = digest
         list_path = f"{key}.{list_key}"
+        # _lists tracks the list now; a whole-value hash of `key` or of the
+        # list alone would call a later whole-value patch "unchanged" while
+        # clients hold the list
+        self._published.pop(key, None)
+        self._published.pop(list_path, None)
         items = value[list_key]
         ids = [str(i.get("id")) for i in items]
         canon = [_canon(i) for i in items]
