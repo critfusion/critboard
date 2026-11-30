@@ -132,6 +132,7 @@ def _apply(held, msg):
                 pos[u["id"]] = len(items)
                 items.append(u)
         if "order" in d:
+            assert len(d["order"]) == len(items), "delta.js rejects an order of the wrong length"
             by = {i["id"]: i for i in items}
             items = [by[i] for i in d["order"]]
         held[root][sub] = items
@@ -285,6 +286,24 @@ def test_a_list_with_a_duplicate_id_then_clean_then_duplicate_again_reaches_the_
     from critdash.state import _canon, list_digest
 
     assert data["lists"] == {"beads.items": list_digest([_canon(i) for i in dup["items"]])}
+
+
+def test_a_unique_list_after_a_duplicate_one_is_sent_whole_not_as_a_delta():
+    # The held list has a duplicate id: a delta keyed by id cannot fit it.
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    held = {}
+    dup = _beads(300)
+    dup["items"] = [*dup["items"], _bead(5, title="second copy")]
+    snap.update_path("beads", dup)
+    _apply(held, _patches(q)[0])
+    clean = _beads(300)
+    snap.update_path("beads", clean)
+    [msg] = _patches(q)
+    assert "deltas" not in msg
+    assert "beads.items" in msg["paths"]
+    _apply(held, msg)
+    assert held["beads"]["items"] == clean["items"]
 
 
 def test_an_unchanged_duplicate_id_list_sends_nothing():
