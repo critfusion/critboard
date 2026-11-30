@@ -197,7 +197,9 @@ class SnapshotStore:
         root = path.split(".")[0]
         for other in [k for k in self._published if k.split(".")[0] == root]:
             del self._published[other]
-        # a whole-value patch also replaces any list held under that root
+        # a whole-value patch also replaces any list held under that root. A
+        # patch to a sibling path clears it too: the next split sends the
+        # whole list, which is safe, only a little larger.
         for other in [k for k in self._lists if k.split(".")[0] == root]:
             del self._lists[other]
         self._published[path] = digest

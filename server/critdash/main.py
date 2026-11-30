@@ -113,7 +113,10 @@ def build_app() -> FastAPI:
                 continue
 
             def handler(signum, frame, prev=prev):
-                loop.call_soon_threadsafe(snap.close)
+                try:
+                    loop.call_soon_threadsafe(snap.close)
+                except RuntimeError:  # the loop is already closed
+                    pass
                 prev(signum, frame)
 
             signal.signal(sig, handler)
@@ -126,10 +129,12 @@ def build_app() -> FastAPI:
         scheduler.start()
         for loop in loops:
             background_tasks.append(asyncio.create_task(loop()))
-        yield
+        try:
+            yield
+        finally:
+            for sig, prev in replaced_handlers:
+                signal.signal(sig, prev)
         snap.close()  # end the SSE streams
-        for sig, prev in replaced_handlers:
-            signal.signal(sig, prev)
         for t in background_tasks:
             t.cancel()
         # Cancel AND await, bounded: a task stuck in a subprocess or a worker

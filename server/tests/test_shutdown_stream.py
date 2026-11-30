@@ -1,6 +1,7 @@
 """A stop signal ends open SSE streams at once: no graceful-timeout cancel,
 no traceback, and the process exits well inside systemd's stop window."""
 
+import asyncio
 import json
 import os
 import signal
@@ -11,7 +12,10 @@ import time
 import urllib.request
 from pathlib import Path
 
+import pytest
+
 from critdash import config as config_mod
+from critdash import main as main_mod
 
 SERVER_DIR = Path(__file__).resolve().parent.parent
 
@@ -91,3 +95,47 @@ def test_sigterm_with_an_sse_client_attached_stops_fast_and_clean(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_the_signal_handlers_are_restored_when_the_app_body_raises(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(config_mod, "CONFIG_DIR", _write_config(tmp_path))
+    # Stand-ins for uvicorn's handlers: the wrapper only replaces a callable one.
+    originals = {sig: signal.signal(sig, lambda *_: None) for sig in (signal.SIGINT, signal.SIGTERM)}
+    before = {sig: signal.getsignal(sig) for sig in originals}
+    try:
+        _run_failing_lifespan(before)
+    finally:
+        for sig, handler in originals.items():
+            signal.signal(sig, handler)
+
+
+def _run_failing_lifespan(before):
+
+    async def run():
+        app = main_mod.build_app()
+        async with app.router.lifespan_context(app):
+            assert signal.getsignal(signal.SIGTERM) is not before[signal.SIGTERM]
+            raise RuntimeError("body failed")
+
+    with pytest.raises(RuntimeError, match="body failed"):
+        asyncio.run(run())
+    assert {sig: signal.getsignal(sig) for sig in before} == before
+
+
+def test_a_stop_signal_after_the_loop_closed_still_reaches_the_previous_handler(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(config_mod, "CONFIG_DIR", _write_config(tmp_path))
+    seen = []
+    original = signal.signal(signal.SIGTERM, lambda signum, frame: seen.append(signum))
+    try:
+        async def run():
+            app = main_mod.build_app()
+            async with app.router.lifespan_context(app):
+                return signal.getsignal(signal.SIGTERM)
+
+        wrapper = asyncio.run(run())  # the loop is closed when this returns
+        wrapper(signal.SIGTERM, None)
+    finally:
+        signal.signal(signal.SIGTERM, original)
+    assert seen == [signal.SIGTERM]
