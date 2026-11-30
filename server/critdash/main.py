@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import signal
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -95,13 +97,39 @@ def build_app() -> FastAPI:
 
     background_tasks: list[asyncio.Task] = []
 
+    def end_streams_on_stop_signal() -> list:
+        """Uvicorn waits for open connections before it runs lifespan
+        shutdown, and an SSE stream never closes by itself: it would sit out
+        the whole graceful timeout and then be cancelled with a traceback.
+        End the streams as soon as the stop signal arrives, then hand the
+        signal to uvicorn's own handler."""
+        if threading.current_thread() is not threading.main_thread():
+            return []
+        loop = asyncio.get_running_loop()
+        replaced = []
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            prev = signal.getsignal(sig)
+            if not callable(prev):
+                continue
+
+            def handler(signum, frame, prev=prev):
+                loop.call_soon_threadsafe(snap.close)
+                prev(signum, frame)
+
+            signal.signal(sig, handler)
+            replaced.append((sig, prev))
+        return replaced
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        replaced_handlers = end_streams_on_stop_signal()
         scheduler.start()
         for loop in loops:
             background_tasks.append(asyncio.create_task(loop()))
         yield
         snap.close()  # end the SSE streams
+        for sig, prev in replaced_handlers:
+            signal.signal(sig, prev)
         for t in background_tasks:
             t.cancel()
         # Cancel AND await, bounded: a task stuck in a subprocess or a worker
