@@ -30,7 +30,8 @@ def _canon(item: Any) -> str:
     if isinstance(item, bool) or item is None:
         return json.dumps(item)
     if isinstance(item, (int, float)):
-        return "#" + struct.pack(">d", float(item) if item else 0.0).hex()
+        value = 0.0 if item == 0 else float(item)  # -0.0 -> +0.0, as JS does
+        return "#" + struct.pack(">d", value).hex()
     if isinstance(item, list):
         return "[" + ",".join(_canon(v) for v in item) + "]"
     if isinstance(item, dict):
