@@ -9,12 +9,34 @@ builder append-only: changing it invalidates the checked-in fixture, which
 must then be regenerated from the pre-change code.
 """
 
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 
 from critdash.store import Store
 
 NOW = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+
+
+def _tie_pair(boundary: str) -> tuple[float, float]:
+    """Doubles straddling a 6-decimal rounding boundary: the first flips its
+    Python round(..., 6) under +1 ulp, the second under -1 ulp. The golden
+    fixture must be able to see a one-ulp shift of a SQL SUM in EITHER
+    direction, so a summation-order or compensated-summation change cannot
+    hide (probe: golden_sens.py)."""
+    b = float(boundary)
+    cands = [b]
+    c = b
+    for _ in range(3):
+        c = math.nextafter(c, -math.inf)
+        cands.append(c)
+    c = b
+    for _ in range(3):
+        c = math.nextafter(c, math.inf)
+        cands.append(c)
+    up = next(c for c in cands if round(math.nextafter(c, math.inf), 6) != round(c, 6))
+    down = next(c for c in cands if round(math.nextafter(c, -math.inf), 6) != round(c, 6))
+    return up, down
 
 PRICING = {
     "models": {
@@ -50,7 +72,8 @@ def build_store(tmp_path) -> Store:
     rows = []
     n = 0
 
-    def add(ts, session, project, model, inp, out, cr, w5, w1, sidechain=0, agent=None, host=None):
+    def add(ts, session, project, model, inp, out, cr, w5, w1, sidechain=0, agent=None, host=None,
+            cost=None):
         nonlocal n
         n += 1
         row = dict(
@@ -63,6 +86,8 @@ def build_store(tmp_path) -> Store:
             row["agent_id"] = agent
         if host:
             row["host"] = host
+        if cost is not None:
+            row["_fixed_cost"] = cost
         rows.append(row)
 
     # Token counts step through values whose per-row costs sit near 6-decimal
@@ -87,9 +112,16 @@ def build_store(tmp_path) -> Store:
     add(_ts(30, 12, 0, 1), "s3", "p2", "claude-sonnet-5", 511, 257, 12344, 22, 32)
     from critdash.pricing import compute_cost_usd
 
+    # Single-row models whose by_model cost sums sit one ulp below/above a
+    # 6-decimal rounding boundary: golden_sens.py must see a diff for BOTH
+    # the +1 ulp and the -1 ulp summation shift on these.
+    up_cost, down_cost = _tie_pair("0.1234565")
+    add(_ts(0, 10, 30), "s-tie", "p1", "claude-tie-up", 3, 3, 3, 1, 1, cost=up_cost)
+    add(_ts(0, 10, 31), "s-tie", "p2", "claude-tie-down", 3, 3, 3, 1, 1, cost=down_cost)
+
     priced = []
     for r in rows:
-        r["cost_usd"] = compute_cost_usd(
+        r["cost_usd"] = r.pop("_fixed_cost") if "_fixed_cost" in r else compute_cost_usd(
             PRICING, r["model"], r["input"], r["output"], r["cache_read"],
             r["cache_write_5m"], r["cache_write_1h"],
         )

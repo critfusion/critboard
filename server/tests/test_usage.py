@@ -13,7 +13,7 @@ from critdash.collectors.usage import (
     parse_jsonl_bytes,
     project_name_from_dir,
 )
-from critdash.store import zero_fill_daily, zero_fill_hourly
+from critdash.store import Store, zero_fill_daily, zero_fill_hourly
 
 
 def _rate(input_, output, cw5m, cw1h, cache_read):
@@ -1805,6 +1805,10 @@ async def test_incremental_last_activity_map_matches_full_scan(tmp_path, tmp_sto
                             "cache_creation_input_tokens": 0}}}),
             _assistant_line("t6", "2026-10-10T11:30:00.000Z", session="s-new", sidechain=True),
             _assistant_line("t7", "2026-10-10T11:45:00.000Z", session="s-another"),
+            # '' is a real session id for the full scan (IS NOT NULL) and must
+            # survive the merge; NULL is not, on either side (finding 4)
+            _assistant_line("t8", "2026-10-10T11:50:00.000Z", session=""),
+            _assistant_line("t9", "2026-10-10T11:55:00.000Z", session=None),
         ]
         with (proj / f"{PARENT}.jsonl").open("a") as f:
             for line in inserts:
@@ -1834,3 +1838,176 @@ def test_rebuild_plans_use_the_ts_index_not_a_full_scan(tmp_store):
     for q in queries:
         plan = " ".join(r[3] for r in tmp_store._conn.execute("EXPLAIN QUERY PLAN " + q))
         assert "idx_usage_events_ts" in plan, plan
+
+
+# -- r3: finer time key, satellite revisions, watermark guards ---------------
+
+
+def _burn_scenario(tmp_path, interval_s: float, mono_delta: float, wall_delta_s: int) -> float:
+    """The r3 probe scenarios as a unit: one row at 11:00:30 (inside the 1h
+    burn window at 12:00:05), an offset-only write, then a tick whose clock
+    advanced by wall_delta_s. Returns the published burn.usd_per_hour_1h."""
+    store = Store(tmp_path / f"s{interval_s}-{mono_delta}.db")
+    store.insert_usage_events([dict(
+        message_id="a", ts="2026-10-10T11:00:30.000Z", session_id="s", project="p",
+        project_path="/p", model="m", input=1000, output=1000, cache_read=0,
+        cache_write_5m=0, cache_write_1h=0, speed=None, is_sidechain=0,
+        web_searches=0, cost_usd=0.5,
+    )])
+    pricing = {"models": {"default": _rate(3.0, 15.0, 3.75, 6.0, 0.3)}, "fast_mode": {}}
+    c = UsageCollector(store=store, pricing=pricing, rollup_interval_s=interval_s)
+    mono = {"t": 100.0}
+    c._monotonic = lambda: mono["t"]
+    start = datetime(2026, 10, 10, 12, 0, 5, tzinfo=UTC)
+    c._now = lambda: start
+    assert c._rollup_and_update_ctx()["burn"]["usd_per_hour_1h"] == 0.5  # cold
+    store.apply_ingest([], [("/x.jsonl", 1, 10, 1.0)])  # offset-only write
+    mono["t"] += mono_delta
+    c._now = lambda: start + timedelta(seconds=wall_delta_s)
+    return c._rollup_and_update_ctx()["burn"]["usd_per_hour_1h"]
+
+
+def test_skip_key_time_bucket_matches_base_at_any_interval(tmp_path):
+    """Finding 1, probes interval0/clockstep: the key's time bucket is the
+    throttle interval, so a wall slide the throttle would have allowed a
+    rebuild for is never skipped; and a wall clock behind its monotonic
+    prediction rebuilds once the interval expires. Values match base at
+    interval 0, 10 and 60."""
+    # slide: +35 s wall. Interval 0/10 rebuild (row left the 1h window);
+    # interval 60 is still inside the throttle and must stay cached.
+    assert _burn_scenario(tmp_path, 0.0, 35, 35) == 0.0
+    assert _burn_scenario(tmp_path, 10.0, 35, 35) == 0.0
+    assert _burn_scenario(tmp_path, 60.0, 35, 35) == 0.5
+    # clockstep: monotonic +70 with the wall only +45 (behind its predicted
+    # position by 25 s). All intervals rebuild; base does too (its
+    # change_count moved and the interval expired).
+    assert _burn_scenario(tmp_path, 0.0, 70, 45) == 0.0
+    assert _burn_scenario(tmp_path, 10.0, 70, 45) == 0.0
+    assert _burn_scenario(tmp_path, 60.0, 70, 45) == 0.0
+    # and a wall step back INSIDE the throttle stays cached (base's
+    # monotonic gate -- the force only applies once the interval expires)
+    assert _burn_scenario(tmp_path, 60.0, 30, -3600) == 0.5
+
+
+@pytest.mark.asyncio
+async def test_kimi_turn_insert_rebuilds_the_publish(tmp_store, monkeypatch):
+    """kimi_turn_events revisions gate the rebuild; without this bump a Kimi
+    ingest would never reach the panels (review finding 3)."""
+    ts = "2026-10-01T10:00:00Z"
+    tmp_store.insert_kimi_turn_events([
+        {"host": "localhost", "session_id": "k1", "ts": ts, "ts_ms": 1,
+         "model": "kimi-for-coding", "tokens": 208, "project": "p"},
+    ])
+    c = UsageCollector(store=tmp_store, pricing=_simple_pricing())
+    c.rollup_interval_s = 60.0
+    c._now = lambda: datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    c._rollup_and_update_ctx()
+
+    tmp_store.insert_kimi_turn_events([
+        {"host": "localhost", "session_id": "k2", "ts": ts, "ts_ms": 2,
+         "model": "kimi-for-coding", "tokens": 999, "project": "p"},
+    ])
+    c._monotonic = lambda: c._rollup_at + 61
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    out = c._rollup_and_update_ctx()
+    assert calls["n"] > 0
+    kimi = {r["window"]: r for r in out["by_provider"] if r["provider"] == "kimi"}
+    assert kimi["all"]["tokens"] == 208 + 999
+
+
+@pytest.mark.asyncio
+async def test_provider_usage_insert_rebuilds_the_publish(tmp_store, monkeypatch):
+    tmp_store.insert_provider_usage_events([
+        dict(provider="codex", host="localhost", session_id="c1", event_key="e1",
+             ts="2026-10-01T10:00:00Z", model="gpt-5-codex", project="p",
+             input=100, output=50, cache_read=10, cache_write=5),
+    ])
+    c = UsageCollector(store=tmp_store, pricing=_simple_pricing())
+    c.rollup_interval_s = 60.0
+    c._now = lambda: datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    c._rollup_and_update_ctx()
+
+    tmp_store.insert_provider_usage_events([
+        dict(provider="codex", host="localhost", session_id="c2", event_key="e2",
+             ts="2026-10-01T10:05:00Z", model="gpt-5-codex", project="p",
+             input=300, output=150, cache_read=30, cache_write=15),
+    ])
+    c._monotonic = lambda: c._rollup_at + 61
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    out = c._rollup_and_update_ctx()
+    assert calls["n"] > 0
+    codex = {r["window"]: r for r in out["by_provider"] if r["provider"] == "codex"}
+    assert codex["all"]["tokens"] == (100 + 50 + 10 + 5) + (300 + 150 + 30 + 15)
+
+
+@pytest.mark.asyncio
+async def test_remote_provider_upsert_rebuilds_the_publish(tmp_store, monkeypatch):
+    c = UsageCollector(store=tmp_store, pricing=_simple_pricing())
+    c.rollup_interval_s = 60.0
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    c._now = lambda: now
+    c._rollup_and_update_ctx()
+
+    tmp_store.upsert_remote_provider_usage_buckets([
+        dict(host="host-b", provider="codex", hour="2026-10-01T10", model="gpt-5-codex",
+             input=400, output=600, cache_read=100, cache_write=50, messages=2),
+    ])
+    c._monotonic = lambda: c._rollup_at + 61
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    out = c._rollup_and_update_ctx()
+    assert calls["n"] > 0
+    codex = {r["window"]: r for r in out["by_provider"] if r["provider"] == "codex"}
+    assert codex["all"]["messages"] == 2
+
+
+@pytest.mark.asyncio
+async def test_activity_watermark_advances_and_rescans_on_drop(tmp_store, monkeypatch):
+    """The incremental map merges rows above the id watermark: the fetch must
+    receive the ADVANCED watermark on every rebuild, and a watermark that
+    moves backwards (a replaced database) must re-run the full scan instead
+    of merging against a foreign id space (review finding 3)."""
+    base = dict(project="p", project_path="/p", model="m", input=1, output=1,
+                cache_read=0, cache_write_5m=0, cache_write_1h=0, speed=None,
+                is_sidechain=0, web_searches=0, cost_usd=0.001)
+
+    def ins(mid, ts):
+        tmp_store.insert_usage_events([dict(base, message_id=mid, ts=ts, session_id=mid)])
+
+    ins("w1", "2026-10-01T10:00:00.000Z")
+    c = UsageCollector(store=tmp_store, pricing=_simple_pricing())
+    c.rollup_interval_s = 0.0
+    now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    c._now = lambda: now
+    c._rollup_and_update_ctx()  # cold: full scan, watermark = current max id
+    cold_max = tmp_store.usage_rollup_key_data()[0]
+
+    seen: list[int] = []
+    real = tmp_store.usage_activity_after
+    monkeypatch.setattr(tmp_store, "usage_activity_after",
+                        lambda w: (seen.append(w), real(w))[1])
+
+    ins("w2", "2026-10-10T10:00:00.000Z")
+    c._rollup_and_update_ctx()
+    assert seen == [cold_max]
+
+    mid_max = tmp_store.usage_rollup_key_data()[0]
+    ins("w3", "2026-10-10T10:30:00.000Z")
+    c._rollup_and_update_ctx()
+    assert seen == [cold_max, mid_max] and mid_max > cold_max
+
+    # a watermark that drops (database swapped under the collector) must
+    # re-run the unbounded scan rather than merge a foreign id space
+    real_key_data = tmp_store.usage_rollup_key_data
+    monkeypatch.setattr(tmp_store, "usage_rollup_key_data",
+                        lambda: (0, *real_key_data()[1:]))
+    unbounded: list[str] = []
+    tmp_store._conn.set_trace_callback(unbounded.append)
+    try:
+        c._rollup_and_update_ctx()
+    finally:
+        tmp_store._conn.set_trace_callback(None)
+    assert any("ROW_NUMBER" in q for q in unbounded)
+    assert c._last_activity_all == {
+        r["session_id"]: (r["ts"], r["model"])
+        for r in tmp_store.usage_last_activity_by_session()
+    }
