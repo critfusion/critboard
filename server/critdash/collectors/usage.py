@@ -373,13 +373,22 @@ class UsageCollector(BaseCollector):
         self.store = store
         self._pricing = pricing or {}
         self.host = host
-        # (store change count, local-day start, minute) -> rollups. A rollup
-        # scans the whole usage table, so an idle tick reuses the last one:
-        # it is rebuilt when any row changed, the local day rolled over, or
-        # the minute changed (the 1h/5m/24h windows are relative to now).
+        # Skip-rebuild key: (usage_events watermark + recost revision + the
+        # real-change revision of every satellite table the rollups read,
+        # local-day start, pricing version, wall-clock bucket). An unchanged
+        # key means no rebuild and no store aggregate calls. The time
+        # component is bucketed at rollup_interval_s seconds so the key is
+        # never coarser than the throttle: with interval < 60 a window slide
+        # inside a wall minute still rebuilds, matching base's change-driven
+        # rebuilds. Offset-only ingests and fully-deduped inserts move
+        # nothing in the key, so they cannot trigger a rebuild on their own.
         self.rollup_interval_s = rollup_interval_s
         self._rollup_at = float("-inf")
+        self._rebuilt_wall: datetime | None = None  # wall clock at the last rebuild
         self._last_activity_all: dict[str, tuple[str, str]] = {}  # sid -> (ts, model), all time
+        self._activity_from_id = 0    # usage_events id watermark for the map
+        self._activity_built = False
+        self.rebuild_count = 0        # full rebuilds since start (diagnostics)
         self._bad_paths: set[str] = set()  # paths already logged as unreadable
         self._rollup_key: tuple | None = None
         self._rollup_cache: dict | None = None
@@ -413,12 +422,62 @@ class UsageCollector(BaseCollector):
     def _monotonic(self) -> float:
         return time.monotonic()
 
+    def _pricing_key(self) -> str:
+        """Content fingerprint of the live pricing table: a hot reload changes
+        remote/provider costing and the budget figures, so it must move the
+        skip-rebuild key even when no row changed."""
+        pricing = self._current_pricing()
+        try:
+            return json.dumps(pricing, sort_keys=True)
+        except (TypeError, ValueError):
+            return repr(pricing)
+
+    def _refresh_last_activity(self) -> None:
+        """All-time last activity per session. Cold start runs the one
+        unbounded scan (the same full scan this map always needed); every
+        later rebuild merges only the rows above the id watermark, fetching
+        just the four columns the merge uses. The merge is pure max
+        semantics, so arrival order never matters and it is exact by
+        construction -- a sum would not be, which is why every cost in the
+        published rollups still comes from a SQL SUM."""
+        store = self.store
+        watermark = store.usage_rollup_key_data()[0]
+        if not self._activity_built or watermark < self._activity_from_id:
+            # unbounded scan, so only ever here: once per process lifetime
+            self._last_activity_all = {
+                r["session_id"]: (r["ts"], r["model"])
+                for r in store.usage_last_activity_by_session()
+            }
+            self._activity_built = True
+        else:
+            for r in store.usage_activity_after(self._activity_from_id):
+                sid = r["session_id"]
+                # NULL sessions never enter the map (the full scan filters
+                # them); '' does (IS NOT NULL keeps it) -- so only the side
+                # chain flag and NULL may skip a row here.
+                if sid is None or r["is_sidechain"]:
+                    continue
+                cur = self._last_activity_all.get(sid)
+                if cur is None or r["ts"] > cur[0]:
+                    self._last_activity_all[sid] = (r["ts"], r["model"])
+        self._activity_from_id = watermark
+
     def _rollup_and_update_ctx(self) -> dict:
         if self.store is None:
             return self._compute_rollups()
         now = self._now()
         day = local_day_start_utc_iso(now, self._tz_name())
-        key = (self.store.change_count(), day, now.strftime("%Y%m%d%H%M"))
+        # The time component is bucketed at the throttle interval: the key
+        # must change at least as often as base's old minute bucket would
+        # have, or head would skip rebuilds base performs (interval < 60) and
+        # publish a window that slid out from under the cache.
+        bucket = max(1, int(self.rollup_interval_s))
+        key = (
+            *self.store.usage_rollup_key_data(),
+            day,
+            self._pricing_key(),
+            int(now.timestamp()) // bucket,
+        )
         rebuild = True
         if self._rollup_cache is not None:
             if key == self._rollup_key:
@@ -430,15 +489,25 @@ class UsageCollector(BaseCollector):
                 # them) and publish the last result between rebuilds, except
                 # when the local day rolled over.
                 fresh = self._monotonic() - self._rollup_at < self.rollup_interval_s
-                rebuild = not (fresh and day == self._rollup_key[1])
+                rebuild = not (fresh and day == self._rollup_key[-3])
+        if not rebuild and self._rebuilt_wall is not None:
+            # The wall clock moved slower than monotonic since the last
+            # rebuild -- a step back, or NTP slewing against monotonic: the
+            # cached windows were computed for a clock that no longer holds.
+            # Rebuild once the throttle allows, the same gate base's
+            # change_count-driven rebuilds respect. A frozen wall (now ==
+            # rebuilt_wall) is not behind; it just has not ticked, and must
+            # not force a rebuild on its own.
+            elapsed = self._monotonic() - self._rollup_at
+            if (elapsed >= self.rollup_interval_s and now != self._rebuilt_wall
+                    and now < self._rebuilt_wall + timedelta(seconds=elapsed)):
+                rebuild = True
         if rebuild:
-            # unbounded scan, so only here: last activity of every session ever seen
-            self._last_activity_all = {
-                r["session_id"]: (r["ts"], r["model"])
-                for r in self.store.usage_last_activity_by_session()
-            }
+            self._refresh_last_activity()
+            self.rebuild_count += 1
             self._rollup_cache = self._compute_rollups()
             self._rollup_key, self._rollup_at = key, self._monotonic()
+            self._rebuilt_wall = now
         # The session map feeds the agent cards: rebuild it every tick.
         self._update_ctx_session_map()
         return self._rollup_cache
