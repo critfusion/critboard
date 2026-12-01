@@ -346,7 +346,10 @@ def test_history_usage_arbitrary_n_hour_window():
     assert len(resp.json()) == 6
 
 
-def test_history_usage_today_window_hour_bucket():
+def test_history_usage_today_window_hour_bucket(monkeypatch, fixed_utc_clock):
+    from critdash.routes import history as history_routes
+
+    monkeypatch.setattr(history_routes, "datetime", fixed_utc_clock)
     client = TestClient(app)
     resp = client.get("/api/history/usage", params={"window": "today", "bucket": "hour"})
     assert resp.status_code == 200

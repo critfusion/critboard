@@ -519,21 +519,22 @@ def _init_git_repo(path, subprocess_module):
     subprocess_module.run(["git", "commit", "-qm", "first"], cwd=path, check=True)
 
 
-def test_collect_productivity_buckets_by_real_commit_day(tmp_path):
+def test_collect_productivity_buckets_by_real_commit_day(tmp_path, monkeypatch):
     import subprocess as sp
 
+    # Pin Git's clock too: a commit and the assertion can straddle midnight.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-11-15T12:00:00+00:00")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-11-15T12:00:00+00:00")
     repo = tmp_path / "repo1"
     repo.mkdir()
     _init_git_repo(repo, sp)
 
     worktrees = [{"path": str(repo), "repo": "repo1"}]
-    rows = rp.collect_productivity(worktrees, worker_pool=4, git_timeout_s=5.0)
+    rows = rp.collect_productivity(worktrees, worker_pool=4, git_timeout_s=5.0, since="2026-11-01")
     assert len(rows) == 1
     assert rows[0]["repo"] == "repo1"
     assert rows[0]["commits"] == 1
-    import datetime as _dt
-
-    assert rows[0]["day"] == _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%d")
+    assert rows[0]["day"] == "2026-11-15"
 
 
 def test_collect_productivity_empty_worktrees_returns_empty():

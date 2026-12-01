@@ -52,6 +52,29 @@ def fixtures_dir() -> Path:
 
 
 @pytest.fixture
+def fixed_utc_clock(monkeypatch, request):
+    """Keep test helpers on a mid-month clock; callers also patch their consumer."""
+    instant = datetime(2026, 11, 15, 12, tzinfo=UTC)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(request.module, "datetime", FixedDatetime)
+    return FixedDatetime
+
+
+@pytest.fixture
+def fixed_usage_clock(monkeypatch, fixed_utc_clock):
+    from critdash.collectors.usage import UsageCollector
+
+    # Keep helper timestamps and all collector reads on the same instant.
+    # Mid-month leaves room for MTD spend outside the rolling 24h window.
+    monkeypatch.setattr(UsageCollector, "_now", lambda self: fixed_utc_clock.now(UTC))
+
+
+@pytest.fixture
 def tmp_store(tmp_path):
     from critdash.store import Store
 
