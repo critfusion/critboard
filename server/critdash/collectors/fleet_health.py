@@ -7,6 +7,8 @@ import json
 import math
 import os
 import re
+import stat
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -36,8 +38,22 @@ def _path(raw) -> Path:
         raise _Unavailable("invalid path") from None
 
 
+@contextmanager
+def _open_regular(raw):
+    path = _path(raw)
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise _Unavailable("not a regular file")
+    # The path may change after stat. Nonblocking open bounds a FIFO race;
+    # fstat checks the actual descriptor before any read or seek.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise _Unavailable("not a regular file")
+        yield f
+
+
 def _read_json(raw):
-    with _path(raw).open("rb") as f:
+    with _open_regular(raw) as f:
         data = f.read(_JSON_BYTES + 1)
     if len(data) > _JSON_BYTES:
         raise _Unavailable("JSON exceeds size limit")
@@ -147,7 +163,7 @@ def _deploy_json(raw) -> dict:
 
 
 def _deploy_tsv(raw) -> dict:
-    with _path(raw).open("rb") as f:
+    with _open_regular(raw) as f:
         size = f.seek(0, os.SEEK_END)
         start = max(0, size - _TAIL_BYTES)
         # Read one boundary byte so a complete line exactly at the tail boundary

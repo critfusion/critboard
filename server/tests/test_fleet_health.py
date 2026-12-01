@@ -1,5 +1,8 @@
 """Invented fleet inputs; no machine-local data is used here."""
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -111,7 +114,8 @@ async def test_missing_unreadable_and_invalid_json_do_not_leak_paths(tmp_path, m
     assert (await c.collect())["fleet_health"]["backups"]["error"] == "malformed JSON"
     def denied(*args, **kwargs):
         raise PermissionError("/path/to/private-file")
-    monkeypatch.setattr(Path, "open", denied)
+    (tmp_path / "deploy.tsv").write_text(line())
+    monkeypatch.setattr(os, "open", denied)
     data = (await c.collect())["fleet_health"]
     assert data["backups"]["error"] == "file unreadable"
     assert data["deploys"]["error"] == "file unreadable"
@@ -183,12 +187,13 @@ async def test_bad_thresholds_use_defaults(tmp_path, value):
 async def test_unreadable_json_falls_back_to_tsv(tmp_path, monkeypatch):
     (tmp_path / "deploy.tsv").write_text(line())
     path = tmp_path / "deploy.json"
-    original = Path.open
-    def deny_json(self, *args, **kwargs):
-        if self == path:
+    path.write_text("[]")
+    original = os.open
+    def deny_json(file, *args, **kwargs):
+        if Path(file) == path:
             raise PermissionError("private detail")
-        return original(self, *args, **kwargs)
-    monkeypatch.setattr(Path, "open", deny_json)
+        return original(file, *args, **kwargs)
+    monkeypatch.setattr(os, "open", deny_json)
     c = collector(tmp_path, deploy_drift_json_path=str(path))
     section = (await c.collect())["fleet_health"]["deploys"]
     assert section["available"] is True
@@ -304,3 +309,58 @@ async def test_valid_unicode_names_survive_transport(tmp_path):
     payload = json.loads(JSONResponse(snap.full_snapshot()).body)["fleet_health"]
     assert payload["backups"]["rows"][0]["chain"] == "example-\u2603"
     assert payload["deploys"]["rows"][0]["service"] == "example-\U0001f600"
+
+
+@pytest.mark.parametrize("input_name,section", [("backups.json", "backups"), ("deploy.tsv", "deploys"),
+                                               ("deploy.json", "deploys")])
+@pytest.mark.parametrize("kind", ["fifo", "directory"])
+def test_special_files_return_without_blocking(tmp_path, input_name, section, kind):
+    write_backup(tmp_path)
+    (tmp_path / "deploy.tsv").write_text(line())
+    path = tmp_path / input_name
+    path.unlink(missing_ok=True)
+    if kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.mkdir()
+    cfg = collector(tmp_path).config
+    if input_name == "deploy.json":
+        cfg["deploy_drift_json_path"] = str(path)
+    # A broken FIFO open must fail this test promptly, never hang the suite.
+    script = ("import json, sys; from critdash.collectors.fleet_health import FleetHealthCollector; "
+              "print(json.dumps(FleetHealthCollector(config=json.loads(sys.argv[1]))._collect_files()))")
+    result = subprocess.run([sys.executable, "-c", script, json.dumps(cfg)],
+                            capture_output=True, text=True, timeout=3, check=True)
+    health = json.loads(result.stdout)["fleet_health"]
+    assert health[section] == {"available": False, "error": "not a regular file", "rows": []}
+    other = "deploys" if section == "backups" else "backups"
+    assert health[other]["available"] is True
+
+
+def test_special_file_is_rejected_before_open(tmp_path, monkeypatch):
+    from critdash.collectors.fleet_health import _read_json, _read_section
+
+    path = tmp_path / "example-directory"
+    path.mkdir()
+    def must_not_open(*args, **kwargs):
+        pytest.fail("special files must not be opened")
+    monkeypatch.setattr(os, "open", must_not_open)
+    assert _read_section(_read_json, str(path))["error"] == "not a regular file"
+
+
+def test_file_swapped_to_fifo_after_stat_does_not_block(tmp_path):
+    path = write_backup(tmp_path)
+    script = """
+import json, os, sys
+from critdash.collectors.fleet_health import _backups, _read_section
+original_open = os.open
+def swap_open(path, flags, *args, **kwargs):
+    os.unlink(path)
+    os.mkfifo(path)
+    return original_open(path, flags, *args, **kwargs)
+os.open = swap_open
+print(json.dumps(_read_section(_backups, sys.argv[1])))
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(path)],
+                            capture_output=True, text=True, timeout=3, check=True)
+    assert json.loads(result.stdout) == {"available": False, "error": "not a regular file", "rows": []}
