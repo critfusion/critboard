@@ -110,6 +110,33 @@ def test_composite_remove_and_order_round_trip(path):
 
 
 @pytest.mark.parametrize("path", PATHS)
+def test_surrogate_composite_keys_remove_and_order_round_trip(path):
+    snap = SnapshotStore("h")
+    q = snap.subscribe()
+    before = rows(path)
+    field = {"worktrees": "path", "agents": "pane", "usage.by_agent": "agent_id",
+             "usage.by_project": "project"}[path]
+    before[0][field] = "/repos/low-\udcff"
+    before[1][field] = 'high-\ud800-"é😀'
+    publish(snap, path, before)
+    take(q)
+    held = copy.deepcopy(snap.snapshot)
+    after = [before[2], before[1], *before[3:]]
+    publish(snap, path, after)
+    patch = take(q)
+    delta = patch["deltas"][path]
+    assert "\\udcff" in delta["remove"][0]
+    assert "\\ud800" in delta["order"][1]
+    out = node({"data": held, "patch": patch, "paths": [path]})
+    # applyDeltas builds the keys with the actual JS per-path key function;
+    # both removal and order must match the Python keys exactly.
+    assert out["ok"]
+    root, _, sub = path.partition(".")
+    assert (out["data"][root][sub] if sub else out["data"][root]) == after
+    assert out["digests"] == snap.list_digests()
+
+
+@pytest.mark.parametrize("path", PATHS)
 def test_duplicate_on_either_side_falls_back_and_recovers(path):
     snap = SnapshotStore("h")
     q = snap.subscribe()

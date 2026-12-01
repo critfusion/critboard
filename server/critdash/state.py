@@ -15,6 +15,12 @@ from typing import Any
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
+def _json_stringify(item: Any) -> str:
+    """Compact JSON with lone surrogates escaped, as in JSON.stringify."""
+    text = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
 def _canon(item: Any) -> str:
     """Digest encoding shared with delta.js: sorted JSON, with numbers as
     # plus big-endian IEEE-754 binary64 hex. This avoids Python/JS decimal
@@ -30,14 +36,13 @@ def _canon(item: Any) -> str:
     if isinstance(item, dict):
         keys = sorted(item, key=lambda k: k.encode("utf-16-be", errors="surrogatepass"))
         return "{" + ",".join(_canon(k) + ":" + _canon(item[k]) for k in keys) + "}"
-    text = json.dumps(item, ensure_ascii=False)
-    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+    return _json_stringify(item)
 
 
 def _composite_key(item: dict, *fields: str) -> str:
     # A JSON array is unambiguous even when a field contains a separator.
     values = [item.get(f, "" if f == "host" else None) for f in fields]
-    return json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+    return _json_stringify(values)
 
 
 def list_digest(canon: list[str]) -> str:

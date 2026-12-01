@@ -16,6 +16,16 @@ function test(name, fn) {
 }
 const b = (id, extra = {}) => ({ id, title: `t ${id}`, labels: [], ...extra });
 
+test("composite worktree keys escape lone surrogates in removals and order", () => {
+  const low = {path: "/repo/\udcff"}, high = {path: "/repo/\ud800"}, plain = {path: "/repo/é😀"};
+  const data = {worktrees: [low, high, plain]};
+  assert.equal(applyDeltas(data, {worktrees: {
+    upsert: [], remove: ['["","/repo/\\udcff"]'],
+    order: ['["","/repo/é😀"]', '["","/repo/\\ud800"]'],
+  }}), true);
+  assert.deepEqual(data.worktrees, [plain, high]);
+});
+
 test("upsert replaces in place and appends new ids", () => {
   const out = applyItemsDelta([b("a"), b("b"), b("c")], { upsert: [b("b", { title: "new" }), b("d")], remove: [] });
   assert.deepEqual(out.map((i) => i.id), ["a", "b", "c", "d"]);
