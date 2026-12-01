@@ -44,10 +44,10 @@ test('section stale only after threshold, missing check is stale', () => {
   assert.equal(sectionStale(0, 26, now), true);
 });
 test('drift states and merged-not-deployed warning', () => {
-  for (const [state, tone] of [['OK', 'ok'], ['NO_SHA', 'warn'], ['DRIFT', 'crit'], ['ERROR', 'crit']]) {
+  for (const [state, tone] of [['OK', 'ok'], ['NO_SHA', 'warn'], ['NO_RECORD', 'warn'], ['FUTURE_STATE', 'warn'], ['DRIFT', 'crit'], ['ERROR', 'crit']]) {
     assert.equal(deployTone({ state }), tone);
   }
-  assert.equal(deployTone({ state: 'DRIFT', main_behind: true }), 'warn');
+  assert.equal(deployTone({ state: 'DRIFT', main_behind: true }), 'crit');
   assert.equal(deployTone({ state: 'ERROR', main_behind: true }), 'crit');
 });
 test('backup rendering sorts red first, excludes parked from summary, shows badges', () => {
@@ -95,4 +95,13 @@ test('clock tick changes ages, summary and stale state without new data', () => 
   assert.match(root.textContent, /1 red \/ 1/);
   assert.match(root.textContent, /37h/);
   assert.match(root.textContent, /Check stale/);
+});
+
+test('unknown state stays verbatim and amber even when main is behind', () => {
+  const root = render({ deploys: section([
+    { service: 'example-new', state: 'FUTURE_STATE', main_behind: true, checked_epoch: epoch },
+  ]) });
+  assert.match(root.textContent, /FUTURE_STATE/);
+  const badge = all(root).find(n => n.textContent === 'FUTURE_STATE' && n.tag === 'span');
+  assert.match(badge.className, /pill-warn/);
 });

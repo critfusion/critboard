@@ -14,7 +14,7 @@ from . import BaseCollector
 
 _TAIL_BYTES = 64 * 1024
 _JSON_BYTES = 1024 * 1024
-_STATES = {"OK", "DRIFT", "NO_SHA", "ERROR"}
+_STATE = re.compile(r"[A-Z][A-Z0-9_]*")
 _BACKUP_STATES = {"OK", "STALE", "SMALL", "MISSING"}
 _SHA = re.compile(r"(?:[0-9a-fA-F]{7,64}|-)")
 
@@ -53,6 +53,10 @@ def _integer(value, *, positive=False) -> bool:
 
 def _name(value) -> bool:
     return isinstance(value, str) and bool(value.strip()) and len(value) <= 256
+
+
+def _state(value) -> bool:
+    return isinstance(value, str) and _STATE.fullmatch(value) is not None
 
 
 def _sha(value) -> bool:
@@ -107,15 +111,15 @@ def _deploy_json(raw) -> dict:
     names = set()
     for row in data:
         if (not isinstance(row, dict) or not _name(row.get("service"))
-                or row.get("state") not in _STATES or not _sha(row.get("live_sha"))
+                or not _state(row.get("state")) or not _sha(row.get("live_sha"))
                 or not _sha(row.get("alerted_sha"))
                 or (row.get("main_sha") is not None and not _sha(row["main_sha"]))
                 or type(row.get("main_behind")) is not bool or row["service"] in names):
-            raise _Unavailable("malformed deploy JSON row")
+            continue
         try:
             checked = _epoch(row.get("checked_at"))
         except (ValueError, OverflowError):
-            raise _Unavailable("malformed deploy JSON timestamp") from None
+            continue
         names.add(row["service"])
         rows.append({
             "service": row["service"], "state": row["state"], "live_sha": row["live_sha"],
@@ -138,33 +142,33 @@ def _deploy_tsv(raw) -> dict:
         boundary, data = data[:1], data[1:]
         if boundary != b"\n":
             data = data.partition(b"\n")[2]
-    try:
-        text = data.decode("utf-8")
-    except UnicodeError:
-        raise _Unavailable("malformed TSV encoding") from None
-    rows = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
+    # Select the newest timestamp before inspecting row fields. Older bad
+    # rows cannot hide current services, and bad current rows cannot revive old ones.
+    candidates = []
+    for line in data.decode("utf-8", errors="replace").splitlines():
         parts = line.split("\t")
-        if (len(parts) != 6 or not _name(parts[1]) or parts[2] not in _STATES
-                or not parts[3].startswith("live=") or not _sha(parts[3][5:])
-                or not parts[4].startswith("alerted=") or not _sha(parts[4][8:])):
-            raise _Unavailable("malformed TSV line")
         try:
             checked = _epoch(parts[0])
         except (ValueError, OverflowError):
-            raise _Unavailable("malformed TSV timestamp") from None
+            continue
+        candidates.append((checked, parts))
+    latest = max((checked for checked, _ in candidates), default=0)
+    rows = []
+    names = set()
+    for checked, parts in candidates:
+        if checked != latest:
+            continue
+        if (len(parts) != 6 or not _name(parts[1]) or not _state(parts[2])
+                or not parts[3].startswith("live=") or not _sha(parts[3][5:])
+                or not parts[4].startswith("alerted=") or not _sha(parts[4][8:])
+                or parts[1] in names):
+            continue
+        names.add(parts[1])
         rows.append({
             "service": parts[1], "state": parts[2], "live_sha": parts[3][5:],
             "alerted_sha": parts[4][8:], "main_sha": None, "main_behind": False,
             "checked_epoch": checked, "comparison": "last_deploy",
         })
-    if rows:
-        latest = max(row["checked_epoch"] for row in rows)
-        rows = [row for row in rows if row["checked_epoch"] == latest]
-        if len({row["service"] for row in rows}) != len(rows):
-            raise _Unavailable("malformed TSV duplicate service")
     return _deploy_section(rows)
 
 

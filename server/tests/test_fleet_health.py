@@ -70,13 +70,13 @@ async def test_latest_tsv_block_and_image_digest(tmp_path):
     assert "private-detail" not in json.dumps(section)
 
 
-@pytest.mark.parametrize("bad", ["malformed", line(state="UNKNOWN"), line(live="not-a-sha"),
+@pytest.mark.parametrize("bad", ["malformed", line(state="bad-state"), line(live="not-a-sha"),
                                     line(stamp="invalid"), line().replace("live=", "other=")])
 async def test_malformed_tsv_is_unavailable(tmp_path, bad):
-    (tmp_path / "deploy.tsv").write_text(line(OLD_STAMP) + bad)
+    (tmp_path / "deploy.tsv").write_text(bad)
     section = (await collector(tmp_path).collect())["fleet_health"]["deploys"]
     assert section["available"] is False
-    assert "malformed" in section["error"]
+    assert section["error"] == "no deploy checks"
     assert section["rows"] == []
 
 
@@ -217,3 +217,46 @@ def test_collector_registration_is_opt_in(tmp_path, monkeypatch, tmp_store, flag
     assert ("fleet_health" in wired.scheduler._states) is (flag is True)
     if flag is True:
         assert wired.scheduler._states["fleet_health"].collector.interval_s == 60
+
+
+@pytest.mark.parametrize("state", ["NO_RECORD", "FUTURE_STATE"])
+@pytest.mark.parametrize("kind", ["tsv", "json"])
+async def test_new_deploy_states_preserved(tmp_path, state, kind):
+    path = tmp_path / f"deploy.{kind}"
+    path.write_text(line(state=state) if kind == "tsv" else json.dumps([json_drift(state=state)]))
+    cfg = {"deploy_drift_json_path": str(path)} if kind == "json" else {}
+    section = (await collector(tmp_path, **cfg).collect())["fleet_health"]["deploys"]
+    assert section["available"] is True
+    assert section["rows"][0]["state"] == state
+
+
+async def test_old_bad_state_cannot_hide_new_block(tmp_path):
+    (tmp_path / "deploy.tsv").write_text(line(OLD_STAMP, state="bad-state") + line())
+    section = (await collector(tmp_path).collect())["fleet_health"]["deploys"]
+    assert section["available"] is True
+    assert section["checked_epoch"] == CHECK
+    assert len(section["rows"]) == 1
+
+
+@pytest.mark.parametrize("bad", [line(state="bad-state"), line(live="broken"), "broken\n",
+                                 line(stamp="invalid"), line(service=""), line()])
+async def test_bad_tsv_row_cannot_hide_other_services(tmp_path, bad):
+    (tmp_path / "deploy.tsv").write_text(line() + bad + line(service="example-second"))
+    section = (await collector(tmp_path).collect())["fleet_health"]["deploys"]
+    assert section["available"] is True
+    assert {r["service"] for r in section["rows"]} == {"example-service", "example-second"}
+
+
+async def test_bad_newest_block_does_not_revive_old_services(tmp_path):
+    (tmp_path / "deploy.tsv").write_text(line(OLD_STAMP) + line(state="bad-state"))
+    section = (await collector(tmp_path).collect())["fleet_health"]["deploys"]
+    assert section["available"] is False
+    assert section["rows"] == []
+
+
+async def test_bad_json_row_cannot_hide_other_services(tmp_path):
+    path = tmp_path / "deploy.json"
+    path.write_text(json.dumps([json_drift(state="bad-state"), json_drift(service="example-second")]))
+    section = (await collector(tmp_path, deploy_drift_json_path=str(path)).collect())["fleet_health"]["deploys"]
+    assert section["available"] is True
+    assert [r["service"] for r in section["rows"]] == ["example-second"]

@@ -13,9 +13,7 @@ export function sectionStale(checkedEpoch, staleAfterH = 26, nowMs = Date.now())
   return !checkedEpoch || nowMs / 1000 - checkedEpoch > staleAfterH * 3600;
 }
 export function deployTone(row) {
-  if (row.state === 'ERROR') return 'crit';
-  if (row.main_behind) return 'warn';
-  return ({ OK: 'ok', DRIFT: 'crit', NO_SHA: 'warn' })[row.state] || 'warn';
+  return ({ OK: 'ok', DRIFT: 'crit', ERROR: 'crit', NO_SHA: 'warn', NO_RECORD: 'warn' })[row.state] || 'warn';
 }
 const badge = (text, tone) => el('span', { class: `pill pill-${tone}` }, text);
 const checkTime = epoch => epoch > 0 ? fmtAbsTime(new Date(epoch * 1000).toISOString()) : '--';
@@ -69,7 +67,8 @@ function render(container, { data, nowMs = Date.now() }) {
       deploy.section.appendChild(el('div', { class: `fleet-health-row fleet-${deployTone(row)}`, 'data-service': row.service }, [
         el('span', { class: 'fleet-name' }, row.service),
         el('div', { class: 'fleet-row-values' }, [
-          badge(row.main_behind && row.state !== 'ERROR' ? 'merged, not deployed' : row.state, deployTone(row)),
+          badge(row.state, deployTone(row)),
+          row.main_behind ? badge('merged, not deployed', 'warn') : null,
           el('code', {}, (row.live_sha || '-').slice(0, 12)),
           el('span', { class: 'fleet-comparison' }, comparison),
         ]),
