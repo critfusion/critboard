@@ -1805,19 +1805,26 @@ async def test_incremental_last_activity_map_matches_full_scan(tmp_path, tmp_sto
                             "cache_creation_input_tokens": 0}}}),
             _assistant_line("t6", "2026-10-10T11:30:00.000Z", session="s-new", sidechain=True),
             _assistant_line("t7", "2026-10-10T11:45:00.000Z", session="s-another"),
-            # '' is a real session id for the full scan (IS NOT NULL) and must
-            # survive the merge; NULL is not, on either side (finding 4)
-            _assistant_line("t8", "2026-10-10T11:50:00.000Z", session=""),
+            # NULL is not a session id on either side (finding 4). A '' id
+            # cannot ride the ingest path: extract_usage_row's `or` collapses
+            # it to NULL, so insert it directly, after cold start.
             _assistant_line("t9", "2026-10-10T11:55:00.000Z", session=None),
         ]
         with (proj / f"{PARENT}.jsonl").open("a") as f:
             for line in inserts:
                 f.write(line + "\n")
+        tmp_store.insert_usage_events([dict(
+            message_id="t8", ts="2026-10-10T11:50:00.000Z", session_id="",
+            project="p", project_path="/p", model="claude-haiku-5",
+            input=1, output=1, cache_read=0, cache_write_5m=0, cache_write_1h=0,
+            speed=None, is_sidechain=0, web_searches=0, cost_usd=0.001,
+        )])
         await c.collect()
         await c.collect()  # idle tick: still no unbounded scan
     finally:
         tmp_store._conn.set_trace_callback(None)
     assert unbounded == []
+    assert "" in c._last_activity_all  # the merge kept the empty id
     assert c._last_activity_all == full_scan()
 
 
