@@ -415,6 +415,7 @@ def test_claude_totals_unchanged_by_provider_usage(tmp_store, tmp_path):
     assert UsageCollector(store=tmp_store, pricing=PRICING)._compute_rollups()["totals"] == before
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_session_map_carries_codex_and_grok_sessions(tmp_store, tmp_path):
     _write_codex(tmp_path / "codex")
     _write_grok(tmp_path / "grok")
@@ -545,6 +546,7 @@ def _history(store, group_by="provider", bucket="day"):
     return build_grouped_history(store, PRICING, "7d", bucket, group_by, since, until)
 
 
+@pytest.mark.usefixtures("fixed_utc_clock")
 def test_history_codex_priced_grok_null_and_totals_stay_claude_only(tmp_store, tmp_path):
     _write_codex(tmp_path / "codex")
     _write_grok(tmp_path / "grok")
@@ -560,6 +562,7 @@ def test_history_codex_priced_grok_null_and_totals_stay_claude_only(tmp_store, t
     assert resp["totals"]["tokens"] == 2 * 1050 + 1050
 
 
+@pytest.mark.usefixtures("fixed_utc_clock")
 def test_history_mixed_priced_and_unpriced_codex_models_is_null(tmp_store, tmp_path):
     text = _codex_records(model="gpt-test", turn="t1", n=1) + _codex_records(model="gpt-nope", turn="t2", n=1)
     _write_codex(tmp_path / "codex", text=text)
@@ -571,6 +574,7 @@ def test_history_mixed_priced_and_unpriced_codex_models_is_null(tmp_store, tmp_p
     assert by_model["gpt-nope"]["cost_usd"][-1] is None
 
 
+@pytest.mark.usefixtures("fixed_utc_clock")
 def test_history_group_by_host_cost_is_claude_only(tmp_store, tmp_path):
     _write_codex(tmp_path / "codex")
     _collector(tmp_store, tmp_path)._ingest()

@@ -174,6 +174,7 @@ def _row_now(message_id: str, cost_usd: float) -> dict:
     )
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_budget_math(tmp_store):
     tmp_store.insert_usage_events([_row_now("b1", 12.5), _row_now("b2", 8.05)])
     collector = UsageCollector(store=tmp_store, pricing={
@@ -227,6 +228,7 @@ def _rollups_with_mtd_and_recent_burn(tmp_store, mtd_cost_usd: float, recent_cos
     return collector._compute_rollups()
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_budget_projection_always_gte_spent_mtd(tmp_store):
     # normal mid-month case: some MTD spend, some recent burn
     data = _rollups_with_mtd_and_recent_burn(tmp_store, mtd_cost_usd=50.0, recent_cost_usd=2.0)
@@ -264,22 +266,27 @@ def test_budget_projection_converges_to_spent_when_month_effectively_over(tmp_st
     assert budget["projected_month_usd"] == pytest.approx(budget["spent_mtd_usd"], abs=0.01)
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_budget_projection_zero_burn_equals_spent_mtd(tmp_store):
     # MTD spend happened >24h ago (outside the burn window) -> zero recent
     # burn rate -> nothing to extrapolate, projection collapses to actual spend
     data = _rollups_with_mtd_and_recent_burn(tmp_store, mtd_cost_usd=50.0, recent_cost_usd=0.0)
     budget = data["budget"]
+    assert data["burn"]["usd_per_hour_24h"] == 0.0
     assert budget["spent_mtd_usd"] == pytest.approx(50.0, abs=1e-6)
     assert budget["projected_month_usd"] == pytest.approx(50.0, abs=1e-6)
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_budget_projection_exceeds_mtd_for_high_spend_low_recent_burn(tmp_store):
     # this is the old-bug scenario: heavy spend earlier in the month, quiet
     # recently -> naive burn.projected_month_usd can fall below spent_mtd_usd,
     # but budget.projected_month_usd must not.
     data = _rollups_with_mtd_and_recent_burn(tmp_store, mtd_cost_usd=4156.57, recent_cost_usd=0.01)
     budget = data["budget"]
-    assert budget["projected_month_usd"] >= budget["spent_mtd_usd"]
+    assert budget["spent_mtd_usd"] == pytest.approx(4156.58, abs=1e-6)
+    # Nov 15 noon -> Dec 1 midnight is 372 hours at 0.01 / 24 USD per hour.
+    assert budget["projected_month_usd"] == pytest.approx(4156.735, abs=1e-6)
     # reproduces the reported bug: naive burn projection was below MTD actual
     assert data["burn"]["projected_month_usd"] < budget["spent_mtd_usd"]
 
@@ -404,6 +411,7 @@ def test_zero_fill_empty_dataset_never_returns_empty_list():
 # -- usage.timeline zero-fill (Fix 1: sparse hours must not compress away) --
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_timeline_sparse_dataset_is_fully_dense_48h(tmp_store):
     now = datetime.now(UTC)
     # only 3 hours have data, scattered across the 48h window -- the fleet
@@ -463,6 +471,7 @@ def test_timeline_no_store_still_yields_48_zero_buckets():
     assert len(timeline) == 48
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_timeline_ends_at_current_hour(tmp_store):
     collector = UsageCollector(store=tmp_store, pricing={
         "models": {"default": _rate(3.0, 15.0, 3.75, 6.0, 0.3)},
@@ -582,6 +591,7 @@ def test_upsert_remote_usage_buckets_replaces_not_accumulates(tmp_store):
     assert rows[0]["messages"] == 5
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_by_host_rollup_includes_host_with_zero_today_usage(tmp_store):
     """Bug 1 regression at the rollup layer: a host with usage entirely in
     the past (nothing in the current hour) has a legitimate tokens_today of
@@ -608,6 +618,7 @@ def test_by_host_rollup_includes_host_with_zero_today_usage(tmp_store):
     assert by_host_all["host-c"]["total"] == 105  # 5 + 100, present in the all-time window
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_union_rollup_combines_local_and_remote_without_double_counting(tmp_store):
     now = datetime.now(UTC)
     ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -696,6 +707,7 @@ def test_by_provider_present_for_every_window(tmp_store):
 # -- regression: adding Kimi data must not change a single Claude figure -----
 
 
+@pytest.mark.usefixtures("fixed_usage_clock")
 def test_kimi_data_present_does_not_change_claude_totals(tmp_store):
     ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     tmp_store.insert_usage_events([_row_now("c1", 12.5), _row_now("c2", 8.05)])
@@ -718,10 +730,8 @@ def test_kimi_data_present_does_not_change_claude_totals(tmp_store):
     assert before["by_project"] == after["by_project"]
     assert before["by_agent"] == after["by_agent"]
     assert before["by_host"] == after["by_host"]
-    # burn/budget project from the wall clock, and the two collects run at
-    # different instants -- compare numerically, not to the last digit.
-    assert before["burn"] == pytest.approx(after["burn"], rel=1e-4)
-    assert before["budget"] == pytest.approx(after["budget"], rel=1e-4)
+    assert before["burn"] == after["burn"]
+    assert before["budget"] == after["budget"]
 
 
 # -- subagent transcripts, local-midnight "today" (q733.12) -------------------
