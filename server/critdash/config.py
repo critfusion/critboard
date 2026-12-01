@@ -189,6 +189,9 @@ DEFAULT_SOURCES = {
     # Opt-in modules. Absent = all off = the default board (agents + beads).
     # See modules.py and config/sources.example.json's _readme.
     "modules": {
+        "fleet_health": {"enabled": False, "backup_freshness_path": "",
+                         "deploy_drift_path": "", "deploy_drift_json_path": "",
+                         "red_after_h": 36, "stale_after_h": 26},
         "infrastructure": {"enabled": False, "book_slug": "infrastructure", "stale_after_days": 90},
         "workflow": {"enabled": False},
         "context": {"enabled": False, "projects_book_slug": "projects", "runbooks_book_slug": "runbooks",

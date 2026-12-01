@@ -287,7 +287,7 @@ Notes on real shapes observed on this host:
 A default install is the board with agents and beads, exactly as before. Extra views exist only
 when `config/sources.json` (machine-local, never tracked) sets `modules.<name>.enabled` to the JSON
 boolean `true`. `config/sources.example.json` ships every module `false`. Config is re-read per
-request, so a change needs no restart.
+request, so a change needs no restart for those API views. The Fleet health collector below reads its settings at startup.
 
 - `GET /api/modules` -> `{"enabled": ["knowledge", ...]}`, in nav order (infrastructure, workflow,
   knowledge, context; `context` has no view). `[]` on a default install.
@@ -389,6 +389,47 @@ request, so a change needs no restart.
   - UI: a `Workflow` tab with four panels (Intended policy, Observed runtime, Assignments, Availability).
     `REVIEW GATE MISSING` is a solid red badge with a thick left border and a count above the list; `STALE`
     and `UNKNOWN` are dashed. Every state is a word, not colour alone. Links are made only from http(s) URLs.
+
+#### Fleet health card (`modules.fleet_health`, off by default)
+
+This read-only module adds a Fleet health card to Live. It has no separate
+navigation tab. Restart the server and reload after changing its settings.
+The layout template lives in `config/layout.example.json` under
+`optional_panels.fleet_health`; existing saved layouts gain it in the layout
+response without a disk rewrite. A saved `fleet_health` panel takes precedence,
+including its `hidden` setting. The module must be enabled to display it.
+
+- Config: `enabled` (strict boolean), `backup_freshness_path`,
+  `deploy_drift_path`, optional `deploy_drift_json_path`, `red_after_h` (36),
+  and `stale_after_h` (26). All source paths are machine-local settings.
+- Polls every 60 seconds, through the normal `fleet_health` snapshot/patch
+  path. File reads never modify the producers' files. Unchanged payloads emit
+  no patch; ages and stale indicators are calculated in the browser and
+  refreshed every 30 seconds, including while disconnected.
+- Backup JSON: an object with `checked_epoch` and `rows`. Each row supplies
+  `chain`, `newest_epoch`, `status` (`OK`, `STALE`, `SMALL`, `MISSING`), and
+  boolean `parked`. Other producer fields are ignored. The card shows the
+  newest off-host copy's age, red at or above `red_after_h`, or if epoch is
+  zero (missing). Parked rows are grey and excluded from the red count.
+  Producer status badges are separate from this threshold. Red rows sort
+  first. The header shows red count / chain count.
+- Drift TSV: only the final 64 KiB are read. Six tab-separated fields are
+  check time (ISO timestamp), service, state (`OK`, `DRIFT`, `NO_SHA`, `ERROR`),
+  `live=<sha|->`, `alerted=<sha|->`, and detail. Current rows share the latest
+  timestamp. Git hashes and 64-hex image digests are accepted. Comparison is
+  labeled `vs last deploy`; it does not imply a main-branch check.
+- Preferred JSON drift: when the optional path is set and readable, read an
+  array of `{service, state, live_sha, alerted_sha, main_sha, main_behind,
+  source, checked_at}`. A non-null `main_sha` means `vs main`; null means
+  `vs last deploy`. `main_behind: true` is amber, labeled `merged, not deployed`.
+  An `ERROR` remains red. Unreadable JSON falls back to TSV; malformed readable
+  JSON reports unavailable rather than concealing a broken preferred source.
+- Drift rows show state, the first 12 hash characters, and UTC check time.
+  DRIFT/ERROR are red, NO_SHA amber, OK green. Neither detail nor source is
+  sent to the browser. File errors use path-free reasons.
+- Each section independently shows unavailable on a missing, unreadable, or
+  malformed source, and stale when its check is older than `stale_after_h`.
+  No source failure blanks the other section or any other dashboard card.
 
 #### Context endpoint (`modules.context`, off by default, API only)
 

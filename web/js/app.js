@@ -263,7 +263,7 @@ function ctxFor(panel) {
   };
 }
 
-function renderPanel(id, { useUpdate = false } = {}) {
+function renderPanel(id, { useUpdate = false, useTick = false } = {}) {
   const entry = state.panelEls[id];
   if (!entry) return;
   const { body, panel, widget, el: card } = entry;
@@ -288,7 +288,9 @@ function renderPanel(id, { useUpdate = false } = {}) {
 
   try {
     const ctx = ctxFor(panel);
-    if (useUpdate && typeof widget.update === "function") {
+    if (useTick && typeof widget.tick === "function") {
+      widget.tick(body, ctx);
+    } else if (useUpdate && typeof widget.update === "function") {
       widget.update(body, ctx);
     } else {
       body.innerHTML = "";
@@ -647,6 +649,12 @@ function tickClock() {
   }
 }
 setInterval(tickClock, 1000);
+// Refresh clock-derived widgets even when SSE has no data changes.
+setInterval(() => {
+  for (const [id, entry] of Object.entries(state.panelEls)) {
+    if (typeof entry.widget?.tick === "function") renderPanel(id, { useTick: true });
+  }
+}, 30000);
 
 // ---------------- data loading ----------------
 
