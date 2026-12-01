@@ -2,8 +2,10 @@
 // Run: node web/js/stream.test.mjs  (server/tests/test_sync_js.py runs it under pytest).
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createStream } from "./stream.js";
-import { beadAgeS, fmtDuration } from "./utils.js";
+import { beadAgeS, fmtDuration, setPath } from "./utils.js";
 import { applyDeltas, digestsFor } from "./delta.js";
 
 let passed = 0;
@@ -61,7 +63,10 @@ function rig({ hidden = false, fetchImpl, ES } = {}) {
     ...clock, hidden: () => hidden, hasData: () => true,
     applyFull: (b) => { log.full.push(b); data.cur = b; },
     applyDeltas: (dl) => applyDeltas(data.cur, dl),
-    applyPatch: (m) => { log.patches.push(m.seq); },
+    applyPatch: (m) => {
+      log.patches.push(m.seq);
+      for (const [path, value] of Object.entries(m.paths || {})) setPath(data.cur, path, value);
+    },
     listDigests: (paths) => digestsFor(data.cur, paths),
     onMatch: () => { log.match += 1; }, onVersion: () => {}, redrawBeads: () => { log.redraws += 1; },
     setConn: (c) => log.conn.push(c), onError: () => { log.errors += 1; },
@@ -361,6 +366,151 @@ await test("a delta that does not fit while the fetch is backed off: the next re
   await tick(); await tick();
   assert.equal(r.fetches.length, 2);
   assert.deepEqual(r.data.cur.beads.items.map((i) => i.id), ["a", "n"]);
+});
+
+await test("mixed root and usage deltas render once and match every resync digest", async () => {
+  const r = rig(); r.stream.connect(); const es = r.sources[0];
+  const body = {seq: 1, aux: "a", worktrees: [{host: "a", path: "/repo", dirty: 0}, {host: "b", path: "/repo", dirty: 0}],
+    usage: {by_agent: [{agent_id: "a", window: "today", total: 0}],
+      by_project: [{project: "demo", window: "today", cost_usd: 0.0}]}};
+  es.emit("snapshot", body);
+  const changed = {host: "a", path: "/repo", dirty: 3};
+  es.emit("patch", {seq: 2, paths: {}, deltas: {
+    worktrees: {upsert: [changed], remove: []},
+    "usage.by_agent": {upsert: [{agent_id: "a", window: "today", total: 5}], remove: []},
+    "usage.by_project": {upsert: [{project: "demo", window: "today", cost_usd: 1e-6}], remove: []},
+  }});
+  assert.deepEqual(r.data.cur.worktrees, [changed, {host: "b", path: "/repo", dirty: 0}]);
+  assert.deepEqual(r.log.patches, [2]);
+  const paths = ["worktrees", "usage.by_agent", "usage.by_project"];
+  es.emit("resync", {seq: 2, aux: "a", lists: digestsFor(r.data.cur, paths)});
+  await tick(); assert.equal(r.fetches.length, 0); assert.equal(r.log.match, 1);
+  const before = structuredClone(r.data.cur);
+  es.emit("patch", {seq: 3, paths: {"usage.burn": {total: 999}}, deltas: {
+    worktrees: {upsert: [{...changed, dirty: 8}], remove: []},
+    "usage.by_agent": {upsert: [], remove: [JSON.stringify(["ghost", "today"])]},
+  }});
+  assert.deepEqual(r.data.cur, before);
+  assert.deepEqual(r.log.patches, [2]);
+  await tick(); assert.equal(r.fetches.length, 1);
+});
+
+await test("consecutive root-child removals from the server converge without a refetch", async () => {
+  // Generate real wire messages: hand-written patches would conceal a server regression.
+  const result = spawnSync(process.env.PYTHON || "python3", ["-c", `
+import copy, json
+from critdash.state import SnapshotStore
+out = []
+for root, parts in (
+    ("sources", {name: {"ok": True} for name in ("alpha", "beta", "gamma")}),
+    ("usage", {"by_agent": [{"agent_id": "a", "window": "today"}],
+               "by_project": [{"project": "p", "window": "today"}], "totals": {}}),
+):
+    store = SnapshotStore("h")
+    queue = store.subscribe()
+    steps = []
+    for count in (3, 2, 1):
+        value = dict(list(parts.items())[:count])
+        if root == "sources": store.update_sources(value)
+        else: store.update_path(root, value)
+        patch = queue.get_nowait()[1]
+        store.publish_resync()
+        steps.append({"value": copy.deepcopy(value), "patch": patch, "resync": queue.get_nowait()[1]})
+    out.append({"root": root, "steps": steps})
+print(json.dumps(out))
+`], { cwd: fileURLToPath(new URL("../../server", import.meta.url)), encoding: "utf8", timeout: 20000 });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  for (const {root, steps} of JSON.parse(result.stdout)) {
+    const r = rig(); r.stream.connect(); const es = r.sources[0];
+    es.emit("snapshot", {seq: 0, aux: steps[0].resync.aux, [root]: {}});
+    for (const [index, {value, patch, resync}] of steps.entries()) {
+      es.emit("patch", patch);
+      assert.deepEqual(r.data.cur[root], value);
+      es.emit("resync", resync);
+      await tick();
+      assert.equal(r.log.match, index + 1);
+      assert.equal(r.fetches.length, 0);
+    }
+  }
+});
+
+await test("a sibling patch then removal from the server converges and resyncs", async () => {
+  const result = spawnSync(process.env.PYTHON || "python3", ["-c", `
+import copy, json
+from critdash.state import SnapshotStore
+out = []
+for root in ("usage", "sources"):
+    store = SnapshotStore("h")
+    value = {"burn": 1, "budget": 2}
+    if root == "usage": value["by_agent"] = [{"agent_id": "demo", "window": "today"}]
+    else: value["alpha"] = {"ok": True}
+    def publish(value):
+        if root == "sources": store.update_sources(value)
+        else: store.update_path(root, value)
+    publish(value)
+    initial = copy.deepcopy(store.with_sync(dict(store.full_snapshot())))
+    queue = store.subscribe()
+    store.update_nested(root, "burn", 3)
+    publish({k: v for k, v in store.snapshot[root].items() if k != "budget"})
+    store.publish_resync()
+    events = []
+    while not queue.empty(): events.append(queue.get_nowait())
+    out.append({"root": root, "initial": initial, "events": events,
+                "expected": store.snapshot[root]})
+print(json.dumps(out))
+`], { cwd: fileURLToPath(new URL("../../server", import.meta.url)), encoding: "utf8", timeout: 20000 });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  for (const {root, initial, events, expected} of JSON.parse(result.stdout)) {
+    const r = rig(); r.stream.connect(); const es = r.sources[0];
+    es.emit("snapshot", initial);
+    for (const [event, data] of events) es.emit(event, data);
+    await tick();
+    assert.deepEqual(r.data.cur[root], expected);
+    assert.equal(r.log.match, 1);
+    assert.equal(r.fetches.length, 0);
+  }
+});
+
+await test("old and late snapshot clients converge after silent writes without a refetch", async () => {
+  const result = spawnSync(process.env.PYTHON || "python3", ["-c", `
+import copy, json
+from critdash.state import SnapshotStore
+out = []
+for root in ("usage", "sources"):
+    for silent in ("nested", "whole"):
+        store = SnapshotStore("h")
+        value = {"burn": 1}
+        if root == "usage": value["by_agent"] = [{"agent_id": "demo", "window": "today"}]
+        store.update_path(root, copy.deepcopy(value))
+        early = copy.deepcopy(store.with_sync(dict(store.full_snapshot())))
+        if silent == "nested": store.update_nested(root, "retired", 99, publish=False)
+        else: store.update_path(root, {**copy.deepcopy(value), "retired": 99}, publish=False)
+        late = copy.deepcopy(store.with_sync(dict(store.full_snapshot())))
+        queue = store.subscribe()
+        value["burn"] = 2
+        if root == "sources": store.update_sources(value)
+        else: store.update_path(root, value)
+        store.publish_resync()
+        events = []
+        while not queue.empty(): events.append(queue.get_nowait())
+        out.append({"root": root, "early": early, "late": late, "events": events,
+                    "expected": store.snapshot[root]})
+print(json.dumps(out))
+`], { cwd: fileURLToPath(new URL("../../server", import.meta.url)), encoding: "utf8", timeout: 20000 });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  for (const {root, early, late, events, expected} of JSON.parse(result.stdout)) {
+    for (const snapshot of [early, late]) {
+      const r = rig(); r.stream.connect(); const es = r.sources[0];
+      es.emit("snapshot", snapshot);
+      for (const [event, data] of events) {
+        es.emit(event, data);
+        assert.deepEqual(r.data.cur[root], expected);
+      }
+      await tick();
+      assert.equal(r.log.match, 1);
+      assert.equal(r.fetches.length, 0);
+    }
+  }
 });
 
 console.log(`${passed} passed`);

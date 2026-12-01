@@ -16,6 +16,16 @@ function test(name, fn) {
 }
 const b = (id, extra = {}) => ({ id, title: `t ${id}`, labels: [], ...extra });
 
+test("composite worktree keys escape lone surrogates in removals and order", () => {
+  const low = {path: "/repo/\udcff"}, high = {path: "/repo/\ud800"}, plain = {path: "/repo/é😀"};
+  const data = {worktrees: [low, high, plain]};
+  assert.equal(applyDeltas(data, {worktrees: {
+    upsert: [], remove: ['["","/repo/\\udcff"]'],
+    order: ['["","/repo/é😀"]', '["","/repo/\\ud800"]'],
+  }}), true);
+  assert.deepEqual(data.worktrees, [plain, high]);
+});
+
 test("upsert replaces in place and appends new ids", () => {
   const out = applyItemsDelta([b("a"), b("b"), b("c")], { upsert: [b("b", { title: "new" }), b("d")], remove: [] });
   assert.deepEqual(out.map((i) => i.id), ["a", "b", "c", "d"]);
@@ -69,6 +79,54 @@ test("listDigest ignores key order and differs on any change", () => {
 
 test("digestsFor gives null for a path that holds no list", () => {
   assert.deepEqual(digestsFor({ beads: {} }, ["beads.items"]), { "beads.items": null });
+});
+
+const key = (...parts) => JSON.stringify(parts);
+const wt = (host, path, dirty = 0) => ({host, path, dirty});
+const agent = (agent_id, window, total = 0) => ({agent_id, window, total});
+const project = (project, window, total = 0) => ({project, window, total});
+
+test("root lists and multiple nested lists use independent composite keys", () => {
+  const data = {worktrees: [wt("a", "/repo"), wt("b", "/repo")], usage: {
+    by_agent: [agent("a", "today"), agent("a", "7d")],
+    by_project: [project("demo", "today"), project("demo", "7d")],
+  }};
+  assert.equal(applyDeltas(data, {
+    worktrees: {upsert: [wt("b", "/repo", 3)], remove: [key("a", "/repo")]},
+    "usage.by_agent": {upsert: [agent("a", "7d", 2)], remove: [key("a", "today")]},
+    "usage.by_project": {upsert: [project("demo", "today", 5)], remove: [], order: [key("demo", "7d"), key("demo", "today")]},
+  }), true);
+  assert.deepEqual(data.worktrees, [wt("b", "/repo", 3)]);
+  assert.deepEqual(data.usage.by_agent, [agent("a", "7d", 2)]);
+  assert.deepEqual(data.usage.by_project, [project("demo", "7d"), project("demo", "today", 5)]);
+});
+
+test("one invalid composite delta leaves every list untouched", () => {
+  const data = {worktrees: [wt("a", "/repo")], usage: {by_agent: [agent("a", "today")]}};
+  const before = structuredClone(data);
+  assert.equal(applyDeltas(data, {
+    worktrees: {upsert: [wt("a", "/repo", 5)], remove: []},
+    "usage.by_agent": {upsert: [], remove: [key("a", "missing")]},
+  }), false);
+  assert.deepEqual(data, before);
+});
+
+test("duplicate base, duplicate order and malformed keys cannot apply", () => {
+  for (const [list, delta] of [
+    [[b("a"), b("a")], {upsert: [b("a")], remove: []}],
+    [[b("a"), b("b")], {upsert: [], remove: [], order: ["a", "a"]}],
+    [[b("a")], {upsert: [{title: "missing id"}], remove: []}],
+    [[b("a")], {upsert: [b("b"), b("b")], remove: []}],
+  ]) assert.equal(applyItemsDelta(list, delta), null);
+});
+
+test("agent panes without session ids remain distinct", () => {
+  const a = {host: "node-a", id: null, pane: "p1", status: "idle"};
+  const b = {...a, pane: "p2"};
+  const changed = {...b, status: "working"};
+  const data = {agents: [a, b]};
+  assert.equal(applyDeltas(data, {agents: {upsert: [changed], remove: [key("node-a", null, "p1")]}}), true);
+  assert.deepEqual(data.agents, [changed]);
 });
 
 console.log(`${passed} passed`);

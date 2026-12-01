@@ -376,3 +376,67 @@ def test_a_lone_surrogate_in_a_title_does_not_break_the_digest():
     snap.update_path("beads", {"stats": {}, "lanes": {}, "items": [item]})
     snap.publish_resync()  # must not raise
     assert _patches(q)[-1]["lists"]["beads.items"]
+
+
+def test_source_health_only_sends_changed_collectors():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    health = {name: {"ok": True, "last_run": "first"} for name in ("agents", "usage", "worktrees")}
+    snap.update_sources(health)
+    first = take_source_patch(q)
+    assert set(first["paths"]) == {"sources.agents", "sources.usage", "sources.worktrees"}
+    snap.update_sources(health)
+    assert q.empty()
+    health["agents"]["last_run"] = "second"
+    snap.update_sources(health)
+    assert take_source_patch(q)["paths"] == {"sources.agents": health["agents"]}
+
+
+def take_source_patch(q):
+    event, patch = q.get_nowait()
+    assert event == "patch" and q.empty()
+    return patch
+
+
+def test_split_root_removal_sends_whole_value_then_resumes_splitting():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_sources({"agents": {"ok": True}, "usage": {"ok": True}})
+    take_source_patch(q)
+    snap.update_sources({"agents": {"ok": True}})
+    assert take_source_patch(q)["paths"] == {"sources": {"agents": {"ok": True}}}
+    snap.update_sources({"agents": {"ok": False}})
+    assert take_source_patch(q)["paths"] == {"sources.agents": {"ok": False}}
+
+
+def test_split_list_removal_does_not_leave_a_stale_client_list():
+    snap = SnapshotStore(host="h")
+    q = snap.subscribe()
+    snap.update_path("usage", {"by_agent": [{"agent_id": "a", "window": "today"}],
+                               "by_project": [{"project": "demo", "window": "today"}]})
+    take_source_patch(q)
+    remaining = {"by_agent": [{"agent_id": "a", "window": "today"}]}
+    snap.update_path("usage", remaining)
+    assert take_source_patch(q)["paths"] == {"usage": remaining}
+    assert "usage.by_project" not in snap.list_digests()
+
+
+def test_silent_whole_write_forgets_even_an_identical_root_hash():
+    snap = SnapshotStore("h")
+    snap.update_path("custom", {"burn": 1})
+    q = snap.subscribe()
+    snap.update_path("custom", {"retired": 99}, publish=False)
+    assert q.empty()
+    snap.update_path("custom", {"burn": 1})
+    assert _drain(q) == [("patch", {"paths": {"custom": {"burn": 1}}, "seq": 2})]
+
+
+def test_silent_version_write_invalidates_generic_patch_baseline():
+    snap = SnapshotStore("h")
+    snap.update_path("version", {"build": "old"})
+    q = snap.subscribe()
+    before_aux = snap.aux_rev()
+    snap.set_version({"build": "new", "retired": 99}, publish=False)
+    assert q.empty() and snap.aux_rev() != before_aux
+    snap.update_path("version", {"build": "old"})
+    assert _drain(q) == [("patch", {"paths": {"version": {"build": "old"}}, "seq": 2})]

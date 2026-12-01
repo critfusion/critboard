@@ -1,4 +1,4 @@
-// Id-keyed list deltas. The server sends {upsert: [items], remove: [ids],
+// Keyed list deltas. The server sends {upsert: [items], remove: [ids],
 // order?: [ids]} for a big list such as beads.items. Pure logic, no DOM.
 // canonical() and listDigest() build the same strings as state.py's _canon()
 // and list_digest(), so a resync event can check the list the client holds.
@@ -8,24 +8,38 @@ import { get, setPath } from "./utils.js";
 // Apply a delta to a list. Returns the new list, or null when the delta does
 // not fit the list we hold (no base list, a removed id we never had, an
 // order that names an unknown id). The caller then fetches a snapshot.
-export function applyItemsDelta(list, delta) {
+const itemKeys = {
+  "beads.items": (i) => i.id,
+  agents: (i) => JSON.stringify([i.host === undefined ? "" : i.host, i.id ?? null, i.pane ?? null]),
+  worktrees: (i) => JSON.stringify([i.host === undefined ? "" : i.host, i.path ?? null]),
+  "usage.by_agent": (i) => JSON.stringify([i.agent_id ?? null, i.window ?? null]),
+  "usage.by_project": (i) => JSON.stringify([i.project ?? null, i.window ?? null]),
+};
+
+export function applyItemsDelta(list, delta, key = itemKeys["beads.items"]) {
   if (!Array.isArray(list) || !delta || !Array.isArray(delta.upsert) || !Array.isArray(delta.remove)) return null;
+  if ([...list, ...delta.upsert].some((i) => !i || typeof i !== "object")) return null;
+  const ids = list.map(key), upsertIds = delta.upsert.map(key);
+  if ([...ids, ...upsertIds, ...delta.remove].some((id) => typeof id !== "string")) return null;
   const gone = new Set(delta.remove);
-  const have = new Set(list.map((i) => i.id));
+  const have = new Set(ids);
+  if (have.size !== ids.length || new Set(upsertIds).size !== upsertIds.length || gone.size !== delta.remove.length) return null;
   for (const id of gone) if (!have.has(id)) return null;
-  const out = list.filter((i) => !gone.has(i.id));
-  const pos = new Map(out.map((i, n) => [i.id, n]));
+  const out = list.filter((i) => !gone.has(key(i)));
+  const pos = new Map(out.map((i, n) => [key(i), n]));
   for (const item of delta.upsert) {
-    if (pos.has(item.id)) {
-      out[pos.get(item.id)] = item;
+    const id = key(item);
+    if (gone.has(id)) return null;
+    if (pos.has(id)) {
+      out[pos.get(id)] = item;
     } else {
-      pos.set(item.id, out.length);
+      pos.set(id, out.length);
       out.push(item);
     }
   }
   if (delta.order) {
-    if (delta.order.length !== out.length) return null;
-    const byId = new Map(out.map((i) => [i.id, i]));
+    if (!Array.isArray(delta.order) || delta.order.length !== out.length || new Set(delta.order).size !== out.length) return null;
+    const byId = new Map(out.map((i) => [key(i), i]));
     const ordered = delta.order.map((id) => byId.get(id));
     if (ordered.some((i) => i === undefined)) return null;
     return ordered;
@@ -38,7 +52,9 @@ export function applyItemsDelta(list, delta) {
 export function applyDeltas(data, deltas) {
   const next = {};
   for (const [path, delta] of Object.entries(deltas || {})) {
-    const list = applyItemsDelta(get(data, path), delta);
+    const key = itemKeys[path];
+    if (!key) return false;
+    const list = applyItemsDelta(get(data, path), delta, key);
     if (list === null) return false;
     next[path] = list;
   }
@@ -47,6 +63,11 @@ export function applyDeltas(data, deltas) {
 }
 
 function canonical(v) {
+  if (typeof v === "number") {
+    const bytes = new Uint8Array(8);
+    new DataView(bytes.buffer).setFloat64(0, v === 0 ? 0 : v);
+    return "#" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
   if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
   if (v !== null && typeof v === "object") {
     return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + canonical(v[k])).join(",") + "}";
