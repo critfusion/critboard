@@ -39,9 +39,11 @@ def node(payload):
     result = subprocess.run(
         ["node", "--input-type=module", "-e", """
 import {applyDeltas, digestsFor} from './js/delta.js';
+import {setPath} from './js/utils.js';
 let raw = ''; for await (const chunk of process.stdin) raw += chunk;
 const {data, patch, paths} = JSON.parse(raw);
 const ok = applyDeltas(data, patch?.deltas);
+if (ok) for (const [path, value] of Object.entries(patch?.paths || {})) setPath(data, path, value);
 console.log(JSON.stringify({ok, data, digests: digestsFor(data, paths)}));
 """], cwd=WEB, input=json.dumps(payload), text=True, capture_output=True, timeout=20,
     )
@@ -174,3 +176,30 @@ def test_resync_digest_matches_js_numbers_and_unicode_for_every_list():
     out = node({"data": snap.snapshot, "paths": paths})
     assert set(snap.list_digests()) == set(paths)
     assert out["digests"] == snap.list_digests()
+
+
+@pytest.mark.parametrize("root", ["sources", "usage"])
+def test_consecutive_root_child_removals_converge(root):
+    snap = SnapshotStore("h")
+    q = snap.subscribe()
+    held = {}
+    parts = ({name: {"ok": True} for name in ("alpha", "beta", "gamma")}
+             if root == "sources" else
+             {"by_agent": rows("usage.by_agent"), "by_project": rows("usage.by_project"), "totals": {}})
+    for count in (3, 2, 1):
+        value = dict(list(parts.items())[:count])
+        if root == "sources":
+            snap.update_sources(value)
+        else:
+            snap.update_path(root, value)
+        patch = take(q)
+        out = node({"data": held, "patch": patch, "paths": list(snap.list_digests())})
+        assert out["ok"]
+        held = out["data"]
+        assert held[root] == snap.snapshot[root] == value
+        snap.publish_resync()
+        event, resync = q.get_nowait()
+        assert event == "resync" and resync["seq"] == patch["seq"]
+        assert resync["lists"] == out["digests"]
+        if root == "usage":
+            assert set(resync["lists"]) == {f"usage.{k}" for k in value if k.startswith("by_")}

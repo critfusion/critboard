@@ -253,11 +253,13 @@ class SnapshotStore:
         part_paths = {f"{key}.{sub}" if sub else key for sub in parts}
         previous_paths = {p for p in self._published.keys() | self._lists.keys()
                           if p.startswith(key + ".")}
-        if previous_paths - part_paths:
+        replaced_root = bool(previous_paths - part_paths)
+        if replaced_root:
             # Ordinary path patches cannot delete a child. Replace the root
             # when its shape shrinks, so removed lists/collectors disappear.
             self._publish_patch(key, value)
-            return
+            # Rebuild the child hashes and list digests below. The next tick
+            # must still see this shape if another child disappears.
         self._published.pop(key, None)
         for sub, items in parts.items():
             path = f"{key}.{sub}" if sub else key
@@ -284,7 +286,7 @@ class SnapshotStore:
             else:
                 paths[path] = items
             self._lists[path] = (ids, canon)
-        if not paths and not deltas:
+        if replaced_root or (not paths and not deltas):
             return
         self.seq += 1
         msg: dict[str, Any] = {"paths": paths, "seq": self.seq}

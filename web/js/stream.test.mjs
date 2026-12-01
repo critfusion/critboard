@@ -2,8 +2,10 @@
 // Run: node web/js/stream.test.mjs  (server/tests/test_sync_js.py runs it under pytest).
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createStream } from "./stream.js";
-import { beadAgeS, fmtDuration } from "./utils.js";
+import { beadAgeS, fmtDuration, setPath } from "./utils.js";
 import { applyDeltas, digestsFor } from "./delta.js";
 
 let passed = 0;
@@ -61,7 +63,10 @@ function rig({ hidden = false, fetchImpl, ES } = {}) {
     ...clock, hidden: () => hidden, hasData: () => true,
     applyFull: (b) => { log.full.push(b); data.cur = b; },
     applyDeltas: (dl) => applyDeltas(data.cur, dl),
-    applyPatch: (m) => { log.patches.push(m.seq); },
+    applyPatch: (m) => {
+      log.patches.push(m.seq);
+      for (const [path, value] of Object.entries(m.paths || {})) setPath(data.cur, path, value);
+    },
     listDigests: (paths) => digestsFor(data.cur, paths),
     onMatch: () => { log.match += 1; }, onVersion: () => {}, redrawBeads: () => { log.redraws += 1; },
     setConn: (c) => log.conn.push(c), onError: () => { log.errors += 1; },
@@ -388,6 +393,45 @@ await test("mixed root and usage deltas render once and match every resync diges
   assert.deepEqual(r.data.cur, before);
   assert.deepEqual(r.log.patches, [2]);
   await tick(); assert.equal(r.fetches.length, 1);
+});
+
+await test("consecutive root-child removals from the server converge without a refetch", async () => {
+  // Generate real wire messages: hand-written patches would conceal a server regression.
+  const result = spawnSync(process.env.PYTHON || "python3", ["-c", `
+import copy, json
+from critdash.state import SnapshotStore
+out = []
+for root, parts in (
+    ("sources", {name: {"ok": True} for name in ("alpha", "beta", "gamma")}),
+    ("usage", {"by_agent": [{"agent_id": "a", "window": "today"}],
+               "by_project": [{"project": "p", "window": "today"}], "totals": {}}),
+):
+    store = SnapshotStore("h")
+    queue = store.subscribe()
+    steps = []
+    for count in (3, 2, 1):
+        value = dict(list(parts.items())[:count])
+        if root == "sources": store.update_sources(value)
+        else: store.update_path(root, value)
+        patch = queue.get_nowait()[1]
+        store.publish_resync()
+        steps.append({"value": copy.deepcopy(value), "patch": patch, "resync": queue.get_nowait()[1]})
+    out.append({"root": root, "steps": steps})
+print(json.dumps(out))
+`], { cwd: fileURLToPath(new URL("../../server", import.meta.url)), encoding: "utf8", timeout: 20000 });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  for (const {root, steps} of JSON.parse(result.stdout)) {
+    const r = rig(); r.stream.connect(); const es = r.sources[0];
+    es.emit("snapshot", {seq: 0, aux: steps[0].resync.aux, [root]: {}});
+    for (const [index, {value, patch, resync}] of steps.entries()) {
+      es.emit("patch", patch);
+      assert.deepEqual(r.data.cur[root], value);
+      es.emit("resync", resync);
+      await tick();
+      assert.equal(r.log.match, index + 1);
+      assert.equal(r.fetches.length, 0);
+    }
+  }
 });
 
 console.log(`${passed} passed`);
