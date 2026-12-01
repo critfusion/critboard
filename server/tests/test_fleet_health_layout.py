@@ -135,3 +135,36 @@ def test_empty_layout_without_recoverable_panels_is_rejected(layout_api):
     doc["panels"] = []
     assert client.post("/api/config/layout", json=doc).status_code == 400
     assert not config.layout_path.exists()
+
+
+def _order_case(layout_api, stored_ids, enabled_order):
+    client, config = layout_api
+    config.sources["modules"] = {"fleet_health": {"enabled": True}}
+    doc = saved_layout()
+    base = {"type": "stat_row", "x": 0, "y": 0, "w": 4, "h": 2}
+    health = doc["panels"][1]
+    doc["panels"] = [health if i == "custom-health" else {"id": i, **base, "y": 10 + n * 2}
+                     for n, i in enumerate(stored_ids)]
+    assert client.post("/api/config/layout", json=doc).status_code == 200
+    config.sources["modules"]["fleet_health"]["enabled"] = False
+    edited = client.get("/api/config/layout").json()
+    by_id = {p["id"]: p for p in edited["panels"]}
+    edited["panels"] = [by_id[i] for i in enabled_order]
+    edited["title"] = "Edited title"
+    assert client.post("/api/config/layout", json=edited).status_code == 200
+    return [p["id"] for p in json.loads(config.layout_path.read_text())["panels"]]
+
+
+def test_disabled_panel_keeps_position_at_start(layout_api):
+    got = _order_case(layout_api, ["custom-health", "a", "b"], ["a", "b"])
+    assert got == ["custom-health", "a", "b"]
+
+
+def test_disabled_panel_keeps_position_in_middle(layout_api):
+    got = _order_case(layout_api, ["a", "b", "custom-health", "c"], ["a", "b", "c"])
+    assert got == ["a", "b", "custom-health", "c"]
+
+
+def test_disabled_panel_save_respects_user_reorder(layout_api):
+    got = _order_case(layout_api, ["a", "custom-health", "b", "c"], ["c", "a", "b"])
+    assert got == ["c", "a", "custom-health", "b"]

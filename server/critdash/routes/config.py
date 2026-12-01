@@ -87,11 +87,17 @@ def register(app: FastAPI, d: Deps) -> None:
                 posted_ids = {p["id"] for p in body["panels"]}
                 # GET may omit inactive modules. An unrelated Settings save
                 # must not delete their saved geometry, visibility or options.
-                for panel in stored.get("panels", []):
+                # Each restored panel goes after its nearest stored predecessor
+                # still present, so it keeps its place and user reorders win.
+                stored_panels = stored.get("panels", [])
+                for i, panel in enumerate(stored_panels):
                     kind = panel.get("type")
                     if (kind in KNOWN_MODULES and module_config(config.sources, kind) is None
                             and panel["id"] not in posted_ids):
-                        body["panels"].append(panel)
+                        ids = [p["id"] for p in body["panels"]]
+                        at = next((ids.index(q["id"]) + 1 for q in reversed(stored_panels[:i])
+                                   if q["id"] in ids), 0)
+                        body["panels"].insert(at, panel)
             errors = validate_layout(body)
             if errors:
                 raise HTTPException(status_code=400, detail={"errors": errors})
