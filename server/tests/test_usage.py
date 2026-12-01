@@ -1,4 +1,5 @@
 import json
+import random
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
@@ -1002,7 +1003,7 @@ async def test_collect_rollups_and_ctx_map_run_off_the_event_loop_thread(tmp_pat
     glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
     c = _usage_collector(tmp_store, glob_, ctx=_ctx(tmp_path))
     seen = {}
-    for name in ("_compute_rollups", "_update_ctx_session_map"):
+    for name in ("_publish_incremental", "_update_ctx_session_map"):
         real = getattr(c, name)
 
         def spy(real=real, name=name):
@@ -1011,7 +1012,7 @@ async def test_collect_rollups_and_ctx_map_run_off_the_event_loop_thread(tmp_pat
 
         setattr(c, name, spy)
     await c.collect()
-    assert set(seen) == {"_compute_rollups", "_update_ctx_session_map"}
+    assert set(seen) == {"_publish_incremental", "_update_ctx_session_map"}
     assert all(t is not threading.main_thread() for t in seen.values())
 
 
@@ -1022,8 +1023,8 @@ async def test_collect_keeps_the_event_loop_responsive_while_rollups_run(tmp_pat
 
     glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
     c = _usage_collector(tmp_store, glob_, ctx=_ctx(tmp_path))
-    real = c._compute_rollups
-    c._compute_rollups = lambda: (time.sleep(0.3), real())[1]  # a slow table scan
+    real = c._publish_incremental
+    c._publish_incremental = lambda: (time.sleep(0.3), real())[1]  # a slow table scan
     lags = []
 
     async def probe():
@@ -1162,32 +1163,45 @@ def test_remote_kimi_day_bucket_counts_when_most_of_it_is_in_window(tmp_store, s
 
 @pytest.mark.asyncio
 async def test_idle_tick_reuses_rollups_and_a_change_rebuilds_them(tmp_path, tmp_store):
+    """An idle tick (same minute, no new rows) reuses the incrementally
+    maintained rollups with no aggregate scan at all. A new message is folded
+    into the cached windows -- also without a table scan -- and the published
+    snapshot equals a from-scratch compute. A minute rollover recomputes the
+    time-relative pieces."""
     now = datetime(2026, 10, 1, 12, 0, 30, tzinfo=UTC)
     glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
     c = _usage_collector(tmp_store, glob_, now=now)
     first = (await c.collect())["usage"]
     assert first["totals"]["all"]["messages"] == 1
 
+    def scans(seen):
+        return [q for q in seen if "usage_events" in q and "SUM" in q]
+
     seen: list[str] = []
     tmp_store._conn.set_trace_callback(seen.append)
     again = (await c.collect())["usage"]
     assert again == first
-    assert [q for q in seen if "usage_events" in q and "SUM" in q] == []  # no table scan on an idle tick
+    assert scans(seen) == []  # no table scan on an idle tick
 
-    # a new message in the transcript changes the store: rollups rebuild
+    # a new message in the transcript is merged into every window it belongs
+    # to: fresh output, still without an aggregate scan
     path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
     with path.open("a") as f:
         f.write(_assistant_line("m2", "2026-10-01T10:05:00.000Z") + "\n")
     seen.clear()
     third = (await c.collect())["usage"]
+    merge_scans = scans(seen)
     assert third["totals"]["all"]["messages"] == 2
-    assert [q for q in seen if "usage_events" in q and "SUM" in q]
+    assert merge_scans == []
+    assert third == _fresh_rollups(tmp_store, now)
 
-    # the minute rolls over with no data change: time-relative windows rebuild
+    # the minute rolls over with no data change: the time-relative pieces
+    # (burn ranges, timeline) recompute
     seen.clear()
     c._now = lambda: now + timedelta(minutes=1)
-    await c.collect()
-    assert [q for q in seen if "usage_events" in q and "SUM" in q]
+    fourth = (await c.collect())["usage"]
+    assert fourth == _fresh_rollups(tmp_store, now + timedelta(minutes=1))
+    assert scans(seen)
 
 
 @pytest.mark.asyncio
@@ -1374,76 +1388,111 @@ def test_concurrent_processes_can_open_one_new_database(tmp_path):
 
 
 
+def _count_aggregate_calls(store, monkeypatch):
+    """Wrap every heavy store aggregate the rollups use with a counter, so a
+    test can assert which full recompute queries ran."""
+    calls = {"n": 0}
+    for name in (
+        "usage_totals", "usage_by_model", "usage_by_project", "usage_by_session",
+        "usage_last_activity_by_session", "usage_timeline_hourly", "usage_category_by_session",
+        "remote_usage_grouped", "kimi_usage_totals", "remote_kimi_usage_totals",
+        "provider_usage_grouped",
+    ):
+        real = getattr(store, name)
+
+        def counted(*args, real=real, **kwargs):
+            calls["n"] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(store, name, counted)
+    return calls
+
+
+def _fresh_rollups(tmp_store, now, ctx=None, pricing=None):
+    """A from-scratch compute over the same store and clock -- the reference
+    the incrementally maintained publish must equal."""
+    c = UsageCollector(ctx=ctx, store=tmp_store, pricing=pricing or _simple_pricing())
+    c._now = lambda: now
+    return c._compute_rollups()
+
+
 @pytest.mark.asyncio
-async def test_rollups_rebuild_at_most_once_per_interval_even_when_rows_keep_landing(tmp_path, tmp_store):
+async def test_rollups_publish_fresh_output_when_rows_keep_landing(tmp_path, tmp_store):
+    """New rows used to wait up to usage_rollup_interval_s for the published
+    snapshot. The incrementally maintained state must reflect them on the very
+    next tick, byte-for-byte equal to a from-scratch compute."""
     now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
     glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
     path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
     c = _usage_collector(tmp_store, glob_, now=now)
-    c.rollup_interval_s = 60.0
-    mono = {"t": 1000.0}
-    c._monotonic = lambda: mono["t"]
+    c.rollup_interval_s = 60.0  # production setting; must not stale the publish
     assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1
 
-    seen: list[str] = []
-    tmp_store._conn.set_trace_callback(seen.append)
-
-    def scans():
-        return [q for q in seen if "usage_events" in q and "SUM" in q]
-
-    for i in range(2, 5):  # a new row every 10 s tick, inside the interval
+    for i in range(2, 5):  # a new row at every 10 s tick
         with path.open("a") as f:
             f.write(_assistant_line(f"m{i}", f"2026-10-01T10:0{i}:00.000Z") + "\n")
-        mono["t"] += 10
         out = await c.collect()
-        assert out["_inserted"] == 1  # ingest still runs every tick
-        assert out["usage"]["totals"]["all"]["messages"] == 1  # last rollup is published
-    assert scans() == []
-
-    mono["t"] += 31  # 61 s since the rebuild: rebuild with every row
-    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 4
-    assert scans()
-
-    # a wall-clock step backwards must not freeze the rollups: only the
-    # monotonic clock times the throttle
-    with path.open("a") as f:
-        f.write(_assistant_line("m5", "2026-10-01T10:09:00.000Z") + "\n")
-    c._now = lambda: now - timedelta(hours=3)
-    mono["t"] += 61
-    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 5
-
-    # a local-day rollover rebuilds at once, even inside the interval
-    c._now = lambda: datetime(2026, 10, 1, 23, 59, 30, tzinfo=UTC)
-    mono["t"] += 61
-    await c.collect()
-    with path.open("a") as f:
-        f.write(_assistant_line("m9", "2026-10-02T00:00:05.000Z") + "\n")
-    c._now = lambda: datetime(2026, 10, 2, 0, 0, 10, tzinfo=UTC)
-    mono["t"] += 10
-    seen.clear()
-    await c.collect()
-    assert scans()
+        assert out["_inserted"] == 1
+        assert out["usage"]["totals"]["all"]["messages"] == i
+        assert out["usage"] == _fresh_rollups(tmp_store, now)
 
 
 @pytest.mark.asyncio
-async def test_session_map_rebuilds_every_tick_while_rollups_are_throttled(tmp_path, tmp_store):
+async def test_unchanged_tick_makes_no_aggregate_calls(tmp_path, tmp_store, monkeypatch):
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0  # production setting; must not stale the publish
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1
+
+    calls = _count_aggregate_calls(tmp_store, monkeypatch)
+    out = await c.collect()  # nothing changed, same minute
+    assert calls["n"] == 0
+    assert out["usage"] == _fresh_rollups(tmp_store, now)
+
+
+@pytest.mark.asyncio
+async def test_session_map_rebuilds_every_tick_and_rollups_stay_fresh(tmp_path, tmp_store):
     now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
     glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
     path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
     ctx = _ctx(tmp_path)
     c = _usage_collector(tmp_store, glob_, ctx=ctx, now=now)
-    c.rollup_interval_s = 60.0
-    c._monotonic = lambda: 1000.0
+    c.rollup_interval_s = 60.0  # production setting; must not stale the publish
     await c.collect()
     assert ctx.usage_by_session[PARENT]["msg_count_today"] == 1
 
     with path.open("a") as f:
         f.write(_assistant_line("m2", "2026-10-01T11:00:00.000Z") + "\n")
-    out = await c.collect()  # same instant: the heavy rollups are throttled
-    assert out["usage"]["totals"]["all"]["messages"] == 1
+    out = await c.collect()  # same instant: the rollups are merge-maintained
+    assert out["usage"]["totals"]["all"]["messages"] == 2
     card = ctx.usage_by_session[PARENT]
     assert card["msg_count_today"] == 2
     assert card["last_activity"] == "2026-10-01T11:00:00.000Z"
+
+
+@pytest.mark.asyncio
+async def test_backfilled_row_with_old_ts_matches_fresh_compute(tmp_path, tmp_store):
+    """A transcript ingested late lands rows with an older ts behind the
+    cached fold order; the published snapshot must still equal a from-scratch
+    compute (the window refolds instead of misordering the float sums)."""
+    now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[
+        _assistant_line("m1", "2026-10-10T11:00:00.000Z"),
+        _assistant_line("m2", "2026-10-10T11:30:00.000Z"),
+    ])
+    proj = tmp_path / PROJ_DIR
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0  # production setting; must not stale the publish
+    assert (await c.collect())["_inserted"] == 2
+
+    (proj / "other-session.jsonl").write_text("\n".join([
+        _assistant_line("b1", "2026-10-01T09:00:00.000Z", session="backfill-session"),
+        _assistant_line("b2", "2026-10-10T11:15:00.000Z", session="backfill-session"),
+    ]) + "\n")
+    out = await c.collect()
+    assert out["_inserted"] == 2
+    assert out["usage"] == _fresh_rollups(tmp_store, now)
 
 
 @pytest.mark.asyncio
@@ -1523,8 +1572,9 @@ async def test_rows_before_resets_after_a_mid_file_flush(tmp_path, tmp_store, mo
 
 
 def test_session_queries_use_the_ts_index_not_a_full_scan(tmp_store):
-    """Without INDEXED BY the planner walks the whole table through the
-    session index for these GROUP BY queries, even for a one-day range."""
+    """Without INDEXED BY the planner walks the whole table through a
+    secondary index for these GROUP BY / SUM queries, even for a one-day
+    range."""
     tmp_store.insert_usage_events([_opus_row("a", 1.0)])
     seen: list[str] = []
     tmp_store._conn.set_trace_callback(seen.append)
@@ -1533,32 +1583,244 @@ def test_session_queries_use_the_ts_index_not_a_full_scan(tmp_store):
     tmp_store.usage_category_by_session(since)
     tmp_store.usage_last_activity_by_session(since)
     tmp_store.usage_sidechain_recent_counts(since)
+    tmp_store.usage_by_project(since)
+    tmp_store.usage_totals(since)
+    tmp_store.usage_totals(since, host="some-host")
+    tmp_store.usage_totals_raw(since)
     tmp_store._conn.set_trace_callback(None)
     queries = [q for q in seen if q.lstrip().upper().startswith("SELECT") and "usage_events" in q]
-    assert len(queries) == 4
+    assert len(queries) == 8
     for q in queries:
         plan = " ".join(r[3] for r in tmp_store._conn.execute("EXPLAIN QUERY PLAN " + q))
         assert "idx_usage_events_ts" in plan, plan
 
 
 @pytest.mark.asyncio
-async def test_a_wall_clock_step_back_cannot_freeze_the_rollups(tmp_path, tmp_store, monkeypatch):
-    import critdash.collectors.usage as usage_mod
-
-    mono = {"t": 5000.0}
-    # the module's own clock, so the real _monotonic() is what is under test
-    monkeypatch.setattr(usage_mod, "time", SimpleNamespace(monotonic=lambda: mono["t"]))
+async def test_a_wall_clock_step_back_still_matches_fresh_compute(tmp_path, tmp_store):
+    """Nothing time-based throttles the publish anymore, so a wall-clock step
+    backwards cannot freeze or skew the rollups: the output tracks the
+    stepped clock exactly like a from-scratch compute."""
     now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
     glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
     path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
     c = _usage_collector(tmp_store, glob_, now=now)
-    c.rollup_interval_s = 60.0
+    c.rollup_interval_s = 60.0  # production setting; must not stale the publish
     await c.collect()
 
-    c._now = lambda: now - timedelta(hours=1)  # the wall clock steps back; monotonic keeps going
+    stepped = now - timedelta(hours=3)
+    c._now = lambda: stepped
     with path.open("a") as f:
         f.write(_assistant_line("m2", "2026-10-01T10:05:00.000Z") + "\n")
-    mono["t"] += 30
-    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1  # inside the interval
-    mono["t"] += 31
-    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 2  # interval over: rebuilt
+    out = await c.collect()
+    assert out["usage"] == _fresh_rollups(tmp_store, stepped)
+
+    c._now = lambda: now
+    out = await c.collect()
+    assert out["usage"] == _fresh_rollups(tmp_store, now)
+
+
+@pytest.mark.asyncio
+async def test_leaving_edge_of_a_sliding_window_triggers_recompute(tmp_path, tmp_store):
+    """7d/30d slide every minute; when a row actually crosses the trailing
+    edge the window must refold, and when nothing leaves the merged cache
+    must still equal a from-scratch compute."""
+    now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    edge = "2026-10-03T12:00:30.000Z"  # 7d before `now` + 3 min: inside now, out at now+3min
+    glob_ = _make_tree(tmp_path, main_lines=[
+        _assistant_line("m-edge", edge),
+        _assistant_line("m-mid", "2026-10-09T11:00:00.000Z"),
+    ])
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0  # production setting; must not stale the publish
+    await c.collect()
+    assert c._rollup_cache["totals"]["7d"]["messages"] == 2
+
+    advanced = now + timedelta(minutes=3)  # edge row leaves the 7d window
+    c._now = lambda: advanced
+    with path.open("a") as f:
+        f.write(_assistant_line("m3", "2026-10-10T11:30:00.000Z") + "\n")
+    out = await c.collect()
+    assert out["usage"]["totals"]["7d"]["messages"] == 2  # m-edge out, m3 + m-mid in
+    assert out["usage"] == _fresh_rollups(tmp_store, advanced)
+
+    quiet = advanced + timedelta(minutes=1)  # no row leaves this minute
+    c._now = lambda: quiet
+    out = await c.collect()
+    assert out["usage"]["totals"]["7d"]["messages"] == 2
+    assert out["usage"] == _fresh_rollups(tmp_store, quiet)
+
+
+@pytest.mark.asyncio
+async def test_remote_bucket_replace_upsert_refreshes_the_publish(tmp_path, tmp_store):
+    """Remote buckets are replace-upserted (same keys, new values), so a row
+    count would never notice a change; the cached remote aggregates must
+    refresh because the table's write revision moves."""
+    now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-10T11:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    await c.collect()
+    hour = "2026-10-10T11"
+    tmp_store.upsert_remote_usage_buckets([dict(
+        host="host-b", hour=hour, model="claude-opus-5", project="demo",
+        input=0, output=100, cache_read=0, cache_write_5m=0, cache_write_1h=0, messages=1,
+    )])
+    out = await c.collect()
+    assert out["usage"]["totals"]["all"]["output"] == 110  # 10 local + 100 remote
+    assert out["usage"] == _fresh_rollups(tmp_store, now)
+
+    # the peer re-probes and its numbers are replace-upserted in place
+    tmp_store.upsert_remote_usage_buckets([dict(
+        host="host-b", hour=hour, model="claude-opus-5", project="demo",
+        input=0, output=250, cache_read=0, cache_write_5m=0, cache_write_1h=0, messages=2,
+    )])
+    out = await c.collect()
+    assert out["usage"]["totals"]["all"]["output"] == 260
+    assert out["usage"]["totals"]["all"]["messages"] == 3
+    assert out["usage"] == _fresh_rollups(tmp_store, now)
+
+
+@pytest.mark.asyncio
+async def test_local_day_rollover_recomputes_today(tmp_path, tmp_store):
+    now = datetime(2026, 10, 1, 23, 59, 30, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T23:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0  # production setting; must not stale the publish
+    await c.collect()
+    assert c._rollup_cache["totals"]["today"]["messages"] == 1
+
+    rolled = datetime(2026, 10, 2, 0, 0, 10, tzinfo=UTC)
+    c._now = lambda: rolled
+    out = await c.collect()
+    assert out["usage"]["totals"]["today"]["messages"] == 0  # yesterday's row left today
+    assert out["usage"]["totals"]["all"]["messages"] == 1
+    assert out["usage"] == _fresh_rollups(tmp_store, rolled)
+
+
+def test_fold_order_rule_accepts_only_scan_ordered_arrivals():
+    """_arrives_in_order is the exactness guard of the incremental folds: a
+    cached sum may only be extended while rows arrive in the order a full
+    scan would fold them. A backfill (ts older than the folded max) or an
+    intra-batch ts inversion would reorder the float additions, so it must
+    force a refold instead."""
+    row = lambda ts: {"ts": ts}  # noqa: E731
+    rule = UsageCollector._arrives_in_order
+    assert rule("2026-10-01T10:00:00Z", [row("2026-10-01T10:00:00Z")])  # exact tie: id order wins
+    assert rule("2026-10-01T10:00:00Z", [
+        row("2026-10-01T10:05:00Z"), row("2026-10-01T10:06:00Z"),
+    ])
+    assert not rule("2026-10-01T10:05:00Z", [row("2026-10-01T10:00:00Z")])  # backfill
+    assert not rule("2026-10-01T10:00:00Z", [
+        row("2026-10-01T10:06:00Z"), row("2026-10-01T10:05:00Z"),
+    ])  # intra-batch inversion
+    assert rule("", [row("2026-10-01T10:00:00Z")])  # empty window accepts anything
+
+
+@pytest.mark.asyncio
+async def test_incremental_last_activity_map_matches_full_scan(tmp_path, tmp_store):
+    """The all-time last-activity map used to refold the whole table on every
+    throttled rebuild; it is now merged from new rows only, and must equal the
+    unbounded store scan after any series of inserts (including same-ts ties
+    and out-of-order arrivals)."""
+    now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    proj = tmp_path / PROJ_DIR
+    glob_ = _make_tree(tmp_path, main_lines=[
+        _assistant_line("t1", "2026-10-01T10:00:00.000Z", session="s-tie"),
+        _assistant_line("tm", "2026-10-05T10:00:00.000Z", session="s-mid"),
+    ])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    await c.collect()
+
+    def full_scan():
+        return {
+            r["session_id"]: (r["ts"], r["model"])
+            for r in tmp_store.usage_last_activity_by_session()
+        }
+
+    assert c._last_activity_all == full_scan()
+
+    def _line_model(mid, ts, session, model):
+        doc = json.loads(_assistant_line(mid, ts, session=session))
+        doc["message"]["model"] = model
+        return json.dumps(doc)
+
+    inserts = [
+        _assistant_line("t3", "2026-10-02T09:00:00.000Z", session="s-backfill"),  # out of order
+        _assistant_line("t4", "2026-10-10T11:00:00.000Z", session="s-tie"),  # newer: wins
+        # exact ts tie with a different model: the map must pick the same one as the scan
+        _line_model("t5", "2026-10-10T11:00:00.000Z", "s-tie", "claude-haiku-5"),
+        _assistant_line("t6", "2026-10-10T11:30:00.000Z", session="s-new",
+                        sidechain=True),  # sidechain: never in the map
+        _assistant_line("t7", "2026-10-10T11:45:00.000Z", session="s-another"),
+    ]
+    with (proj / f"{PARENT}.jsonl").open("a") as f:
+        for line in inserts:
+            f.write(line + "\n")
+    await c.collect()
+    assert c._last_activity_all == full_scan()
+
+
+def _prop_row(rng, mid, ts):
+    model = rng.choice(["claude-opus-5", "claude-sonnet-5", "claude-haiku-5"])
+    session = rng.choice(["ps-1", "ps-2", "ps-3", None])
+    project = rng.choice(["demo", "demo-two", None])
+    out = rng.choice([0, 1, 10, 500])
+    return dict(
+        message_id=mid, ts=ts, session_id=session, project=project, project_path="/p",
+        model=model, input=rng.randint(0, 2000), output=out,
+        cache_read=rng.randint(0, 50000), cache_write_5m=rng.randint(0, 5000),
+        cache_write_1h=rng.randint(0, 5000), speed=None,
+        is_sidechain=rng.random() < 0.2, web_searches=0,
+        cost_usd=rng.random() * 0.05,
+    )
+
+
+@pytest.mark.asyncio
+async def test_incremental_rollups_equal_fresh_compute_under_random_steps(tmp_path, tmp_store):
+    """Property test: random inserts (fresh, backdated, tied), clock steps of
+    seconds to days, and pricing swaps. After every step the published usage
+    snapshot -- and the ctx session map -- must equal a from-scratch compute
+    over the same store and clock. Fixed seed; keep it fast."""
+    rng = random.Random(20261001)
+    now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path)  # ingest has nothing to read; rows go in via the store
+    ctx = _ctx(tmp_path)
+    c = UsageCollector(ctx=ctx, projects_glob=glob_, store=tmp_store, pricing=_simple_pricing())
+    c.rollup_interval_s = 60.0  # production setting; throttling must not stale the publish
+    c._now = lambda: now
+    mid_n = 0
+
+    for step in range(60):
+        action = rng.random()
+        if action < 0.55:  # random inserts, mostly recent, some backdated/tied
+            for _ in range(rng.randint(1, 6)):
+                mid_n += 1
+                kind = rng.random()
+                if kind < 0.70:
+                    ts = (now - timedelta(minutes=rng.randint(0, 60 * 24)))
+                elif kind < 0.90:
+                    ts = (now - timedelta(days=rng.randint(1, 35)))
+                else:
+                    ts = now  # ties at the top
+                row = _prop_row(rng, f"prop-{mid_n}", ts.strftime("%Y-%m-%dT%H:%M:%S.000Z"))
+                tmp_store.insert_usage_events([row])
+        elif action < 0.90:  # clock step: seconds .. days
+            now += timedelta(seconds=rng.choice([7, 31, 61, 300, 901, 3600, 9000, 86400]))
+            continue  # the next collect drives the publish
+        else:  # pricing swap
+            rates = [r for r in (2.0, 3.0, 5.0) if r != c._pricing["models"]["default"]["input"]]
+            c._pricing = {
+                "models": {"default": _rate(rng.choice(rates), 15.0, 3.75, 6.0, 0.3)},
+                "fast_mode": {}, "monthly_budget_usd": 2000.0,
+            }
+            continue
+
+        published = await c.collect()
+        assert published["usage"] == _fresh_rollups(tmp_store, now, ctx=None,
+                                                    pricing=c._pricing), f"step {step}"
+        ref_ctx = _ctx(tmp_path)
+        ref = UsageCollector(ctx=ref_ctx, projects_glob=glob_, store=tmp_store,
+                             pricing=c._pricing)
+        ref._now = lambda n=now: n
+        ref._rollup_and_update_ctx()
+        assert ctx.usage_by_session == ref_ctx.usage_by_session, f"step {step} session map"
