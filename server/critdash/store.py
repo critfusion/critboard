@@ -408,6 +408,11 @@ class Store:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # Per-table write counters, bumped ONLY when a write actually changed
+        # rows (rowcount > 0). UsageCollector keys its skip-rebuild cache on
+        # them: an offset-only ingest, or an INSERT OR IGNORE that deduped to
+        # zero rows, changes nothing and must not invalidate the cache.
+        self._table_revisions: dict[str, int] = {}
         # Switching a NEW file to WAL takes a lock that SQLite does not wait
         # for (the busy handler is not called for this pragma), so several
         # processes opening one fresh database race. Retry the switch.
@@ -463,6 +468,50 @@ class Store:
             # above (or the fresh CREATE TABLE) guarantees it exists.
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_events_host ON usage_events(host)")
             self._conn.commit()
+
+    def _bump(self, table: str) -> None:
+        """Advance the write counter for `table` (call under self._lock)."""
+        self._table_revisions[table] = self._table_revisions.get(table, 0) + 1
+
+    def table_revision(self, table: str) -> int:
+        """The write counter for `table`: a cheap exact "did real rows change"
+        token (0 = never touched, or only no-op writes)."""
+        with self._lock:
+            return self._table_revisions.get(table, 0)
+
+    def usage_rollup_key_data(self) -> tuple[int, int, int, int, int, int, int]:
+        """The change-detection half of the usage collector's skip-rebuild key:
+        the usage_events watermark (new inserts move it) plus its recost
+        revision (the only in-place UPDATE) and the revision of every
+        satellite table the rollups read. Anything that can change usage.* is
+        here; an offset-only ingest or a fully-deduped insert touches none of
+        it, so an idle dashboard stops re-rolling entirely."""
+        with self._lock:
+            max_id = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM usage_events"
+            ).fetchone()[0]
+            rev = self._table_revisions
+            return (
+                max_id,
+                rev.get("usage_events", 0),
+                rev.get("remote_usage_buckets", 0),
+                rev.get("remote_kimi_usage_buckets", 0),
+                rev.get("remote_provider_usage_buckets", 0),
+                rev.get("kimi_turn_events", 0),
+                rev.get("provider_usage_events", 0),
+            )
+
+    def usage_activity_after(self, max_rowid: int) -> list[sqlite3.Row]:
+        """id-ordered (ts, session_id, model, is_sidechain) rows above the
+        watermark -- the only columns the incrementally maintained all-time
+        last-activity map needs, so a merge costs O(new rows), not a table
+        scan (and never runs at cold start, which does the one full scan)."""
+        with self._lock:
+            return self._conn.execute(
+                """SELECT ts, session_id, model, is_sidechain
+                   FROM usage_events WHERE id > ? ORDER BY id""",
+                (max_rowid,),
+            ).fetchall()
 
     def close(self) -> None:
         with self._lock:
@@ -565,8 +614,11 @@ class Store:
         if not rows:
             return 0
         with self._lock:
-            self._conn.executemany(sql, rows)
+            cur = self._conn.executemany(sql, rows)
             self._conn.commit()
+            if cur.rowcount:
+                # sql is "INSERT INTO <table> ..." from a fixed internal template
+                self._bump(sql.split()[2])
         return len(rows)
 
     # -- remote usage buckets -------------------------------------------------
@@ -667,6 +719,7 @@ class Store:
             if changed:
                 self._conn.executemany("UPDATE usage_events SET cost_usd = ? WHERE id = ?", changed)
                 self._conn.commit()
+                self._bump("usage_events")  # in-place cost rewrite: invalidate usage caches
             return len(changed)
 
     def checkpoint(self) -> tuple[int, int, int]:
@@ -724,6 +777,9 @@ class Store:
             clauses.append("host = ?")
             params.append(host)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        # With a `ts >= ?` bound the planner otherwise walks the whole table
+        # through the host index; the ts range is the selective side.
+        indexed = "INDEXED BY idx_usage_events_ts" if since_iso else ""
         with self._lock:
             row = self._conn.execute(
                 f"""SELECT
@@ -733,7 +789,7 @@ class Store:
                         COALESCE(SUM(cache_write_5m + cache_write_1h),0) AS cache_write,
                         COALESCE(SUM(cost_usd),0.0) AS cost_usd,
                         COUNT(*) AS messages
-                    FROM usage_events {where}""",
+                    FROM usage_events {indexed} {where}""",
                 params,
             ).fetchone()
         total = row["input"] + row["output"] + row["cache_read"] + row["cache_write"]
@@ -765,6 +821,9 @@ class Store:
 
     def usage_by_project(self, since_iso: str | None = None) -> list[sqlite3.Row]:
         where = "WHERE ts >= ?" if since_iso else ""
+        # Without this hint the planner walks the whole table through the
+        # project index to avoid a sort, even when `ts >= ?` matches few rows.
+        indexed = "INDEXED BY idx_usage_events_ts" if since_iso else ""
         params = [since_iso] if since_iso else []
         with self._lock:
             return self._conn.execute(
@@ -772,7 +831,7 @@ class Store:
                         COALESCE(SUM(input+output+cache_read+cache_write_5m+cache_write_1h),0) AS total,
                         COALESCE(SUM(cost_usd),0.0) AS cost_usd,
                         COUNT(*) AS messages
-                    FROM usage_events {where} GROUP BY project""",
+                    FROM usage_events {indexed} {where} GROUP BY project""",
                 params,
             ).fetchall()
 
@@ -1369,6 +1428,8 @@ class Store:
                 rows,
             )
             self._conn.commit()
+            if cur.rowcount:
+                self._bump("kimi_turn_events")
             return cur.rowcount
 
     def insert_kimi_error_events(self, rows: Iterable[dict]) -> int:
@@ -1495,6 +1556,8 @@ class Store:
                 rows,
             )
             self._conn.commit()
+            if cur.rowcount:
+                self._bump("provider_usage_events")
             return cur.rowcount
 
     def upsert_remote_provider_usage_buckets(self, rows: Iterable[dict]) -> int:
@@ -1502,7 +1565,7 @@ class Store:
         if not rows:
             return 0
         with self._lock:
-            self._conn.executemany(
+            cur = self._conn.executemany(
                 """INSERT INTO remote_provider_usage_buckets
                    (host, provider, hour, model, input, output, cache_read, cache_write, messages)
                    VALUES (:host, :provider, :hour, :model, :input, :output, :cache_read,
@@ -1513,6 +1576,8 @@ class Store:
                 rows,
             )
             self._conn.commit()
+            if cur.rowcount:
+                self._bump("remote_provider_usage_buckets")
             return len(rows)
 
     def provider_usage_grouped(
