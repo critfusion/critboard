@@ -485,7 +485,7 @@ class Store:
         revision (the only in-place UPDATE) and the revision of every
         satellite table the rollups read. Anything that can change usage.* is
         here; an offset-only ingest or a fully-deduped insert touches none of
-        it, so an idle dashboard stops re-rolling entirely."""
+        it, so neither can dirty the skip-rebuild key on its own."""
         with self._lock:
             max_id = self._conn.execute(
                 "SELECT COALESCE(MAX(id), 0) FROM usage_events"
