@@ -31,6 +31,7 @@ import glob
 import json
 import logging
 import os
+import time
 from datetime import UTC, datetime, timedelta
 
 from ..pricing import PRICED_PROVIDERS, compute_cost_usd, compute_provider_cost_usd
@@ -274,68 +275,21 @@ def _merge_timeline(local_timeline: list[dict], remote_hour_model_rows, pricing:
     return merged
 
 
-def _sorted_group_keys(keys):
-    """The order GROUP BY emits: NULLs first, then ascending (SQLite's sorter
-    ordering). The folded caches publish in this order so their output never
-    depends on which plan the planner picked."""
-    return sorted(keys, key=lambda k: (k is not None, k))
-
-
-def _fold_totals(acc: dict, r) -> None:
-    """Extend a usage_totals_raw()-shaped accumulator with one row. Token
-    sums are integers (exact in any order); cost_usd only stays bitwise-equal
-    to a full SQL SUM while rows are folded in scan order (the caller's
-    _arrives_in_order rule)."""
-    cw = r["cache_write_5m"] + r["cache_write_1h"]
-    acc["input"] += r["input"]
-    acc["output"] += r["output"]
-    acc["cache_read"] += r["cache_read"]
-    acc["cache_write"] += cw
-    acc["total"] += r["input"] + r["output"] + r["cache_read"] + cw
-    acc["cost_usd"] += r["cost_usd"]
-    acc["messages"] += 1
-
-
-def _fold_model(acc: dict, r) -> None:
-    g = acc.get(r["model"])
-    if g is None:
-        g = acc[r["model"]] = {
-            "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
-            "cost_usd": 0.0, "messages": 0,
-        }
-    g["input"] += r["input"]
-    g["output"] += r["output"]
-    g["cache_read"] += r["cache_read"]
-    g["cache_write"] += r["cache_write_5m"] + r["cache_write_1h"]
-    g["cost_usd"] += r["cost_usd"]
-    g["messages"] += 1
-
-
-def _fold_total_group(acc: dict, key, r) -> None:
-    g = acc.get(key)
-    if g is None:
-        g = acc[key] = {"total": 0, "cost_usd": 0.0, "messages": 0}
-    g["total"] += r["input"] + r["output"] + r["cache_read"] + r["cache_write_5m"] + r["cache_write_1h"]
-    g["cost_usd"] += r["cost_usd"]
-    g["messages"] += 1
-
-
-def _by_host_rollup(pricing: dict, wname: str, local_host: str, local_totals: dict,
-                    remote_host_rows) -> list[dict]:
+def _by_host_rollup(store, since_iso: str | None, local_host: str, pricing: dict) -> list[dict]:
+    local_totals = store.usage_totals(since_iso, host=local_host)
     out = [{
         "host": local_host, "total": local_totals["total"],
-        "cost_usd": round(local_totals["cost_usd"], 6), "messages": local_totals["messages"],
-        "window": wname,
+        "cost_usd": local_totals["cost_usd"], "messages": local_totals["messages"],
     }]
 
     per_host: dict[str, dict] = {}
-    for r in remote_host_rows:
+    for r in store.remote_usage_grouped(("host", "model"), since_iso=since_iso):
         h = per_host.setdefault(r["host"], {"total": 0, "cost_usd": 0.0, "messages": 0})
         h["total"] += r["input"] + r["output"] + r["cache_read"] + r["cache_write_5m"] + r["cache_write_1h"]
         h["messages"] += r["messages"]
         h["cost_usd"] = round(h["cost_usd"] + _remote_row_cost(pricing, r), 6)
     for host_name, v in per_host.items():
-        out.append({"host": host_name, **v, "window": wname})
+        out.append({"host": host_name, **v})
     return out
 
 
@@ -419,26 +373,16 @@ class UsageCollector(BaseCollector):
         self.store = store
         self._pricing = pricing or {}
         self.host = host
-        # Deprecated: rollups used to be time-throttled to one rebuild per
-        # usage_rollup_interval_s, publishing a stale snapshot between
-        # rebuilds. They are now maintained incrementally and published fresh
-        # every tick, so the interval no longer applies; the argument stays
-        # for wiring/config compatibility.
+        # (store change count, local-day start, minute) -> rollups. A rollup
+        # scans the whole usage table, so an idle tick reuses the last one:
+        # it is rebuilt when any row changed, the local day rolled over, or
+        # the minute changed (the 1h/5m/24h windows are relative to now).
         self.rollup_interval_s = rollup_interval_s
-        self._bad_paths: set[str] = set()  # paths already logged as unreadable
+        self._rollup_at = float("-inf")
         self._last_activity_all: dict[str, tuple[str, str]] = {}  # sid -> (ts, model), all time
+        self._bad_paths: set[str] = set()  # paths already logged as unreadable
+        self._rollup_key: tuple | None = None
         self._rollup_cache: dict | None = None
-        # Incremental rollup state (see _publish_incremental). The published
-        # snapshot is a pure function of (DB state, clock); these caches make
-        # it cheap to keep that invariant on every tick instead of throttling.
-        self._last_id = 0        # usage_events id watermark already folded
-        self._usage_rev = -1     # usage_events write revision seen (recost)
-        self._win: dict[str, dict] = {}   # named window -> folded local pieces
-        self._burn: dict[str, dict] = {}  # "1h"/"24h"/"5m" -> folded totals
-        self._month: dict | None = None   # folded month-to-date totals
-        self._timeline: dict | None = None  # {"since", "max_ts", "hours": {bucket: row}}
-        self._remote_cache: dict = {}     # (grouping, since) -> (revision, rows)
-        self._sat_cache: dict = {}        # (kind, since) -> (revision, value)
 
     def _current_pricing(self) -> dict:
         if self.ctx is not None and self.ctx.pricing:
@@ -466,317 +410,38 @@ class UsageCollector(BaseCollector):
 
         return {"usage": usage_data, "_inserted": inserted}
 
+    def _monotonic(self) -> float:
+        return time.monotonic()
+
     def _rollup_and_update_ctx(self) -> dict:
         if self.store is None:
             return self._compute_rollups()
-        # The rollups are maintained incrementally and published fresh every
-        # tick. Every store read takes the store lock; the ctx write is one
-        # attribute assignment of a freshly built dict.
-        published = self._publish_incremental()
-        # The session map feeds the agent cards: rebuild it every tick (its
-        # queries are bounded to today and the recent window; the all-time
-        # last-activity map it falls back to is folded from new rows).
-        self._update_ctx_session_map()
-        return published
-
-    # -- incremental rollup maintenance -------------------------------------
-    #
-    # Contract: for the same DB state and clock, the published usage.* is
-    # byte-for-byte what _compute_rollups() (a from-scratch compute) would
-    # produce. _compute_rollups stays the untouched reference; the tick path
-    # keeps cached per-window aggregates and:
-    #   - folds new usage_events rows (fetched by id watermark) into every
-    #     window they belong to. A fold is only legal while rows arrive in
-    #     ts order within each window (newer than the folded max ts): the
-    #     float sums then extend in exactly the fold order a full scan uses,
-    #     bitwise. A backfilled row (older ts) makes the window refold.
-    #   - refolds a sliding window (7d/30d) when the wall clock crosses a
-    #     minute AND a row actually crossed the trailing edge (a one-range
-    #     index probe). The `since` strings are minute-granular, so between
-    #     crossings the window content only changes via inserts.
-    #   - recomputes the cheap per-minute pieces (burn ranges, 48h timeline)
-    #     at every minute crossing outright.
-    #   - refolds everything when usage_events changed in place (recost).
-    # Grouped outputs are emitted in GROUP BY order (NULLs first, then
-    # ascending), which the fold preserves by construction.
-
-    _REMOTE_GROUP_TABLE = {
-        ("model",): "remote_usage_buckets",
-        ("project", "model"): "remote_usage_buckets",
-        ("host", "model"): "remote_usage_buckets",
-        ("hour", "model"): "remote_usage_buckets",
-    }
-    _SAT_TABLES = {
-        "kimi": "kimi_turn_events",
-        "rkimi": "remote_kimi_usage_buckets",
-        "provider_local": "provider_usage_events",
-        "provider_remote": "remote_provider_usage_buckets",
-    }
-
-    def _reset_incremental(self) -> None:
-        self._win = {}
-        self._burn = {}
-        self._month = None
-        self._timeline = None
-        self._last_activity_all = {}
-
-    def _publish_incremental(self) -> dict:
-        store = self.store
         now = self._now()
-        windows = self._windows()
-        since_48h = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        since_1h = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        since_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        since_5m = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        month_start = now.strftime("%Y-%m-01T00:00:00Z")
-
-        max_id, rev = store.usage_watermark()
-        rows: list = []
-        force = False
-        if max_id < self._last_id:
-            self._reset_incremental()  # a different database took the path over
-        if rev != self._usage_rev and max_id == self._last_id:
-            force = True  # in-place updates (recost): every cached fold is suspect
-        if max_id != self._last_id:
-            rows = store.usage_events_after(self._last_id)
-        cold = not self._win
-        if cold:
-            # unbounded scan, and only ever here: once per process lifetime
+        day = local_day_start_utc_iso(now, self._tz_name())
+        key = (self.store.change_count(), day, now.strftime("%Y%m%d%H%M"))
+        rebuild = True
+        if self._rollup_cache is not None:
+            if key == self._rollup_key:
+                rebuild = False
+            else:
+                # Something changed. On a live fleet new rows land every tick,
+                # so rebuild the full-table rollups at most once per
+                # rollup_interval_s (monotonic: a clock step must not freeze
+                # them) and publish the last result between rebuilds, except
+                # when the local day rolled over.
+                fresh = self._monotonic() - self._rollup_at < self.rollup_interval_s
+                rebuild = not (fresh and day == self._rollup_key[1])
+        if rebuild:
+            # unbounded scan, so only here: last activity of every session ever seen
             self._last_activity_all = {
                 r["session_id"]: (r["ts"], r["model"])
-                for r in store.usage_last_activity_by_session()
+                for r in self.store.usage_last_activity_by_session()
             }
-        self._last_id, self._usage_rev = max_id, rev
-
-        for wname, since in windows.items():
-            self._sync_window(wname, since, rows, force)
-        self._sync_burn("1h", since_1h, rows, force)
-        self._sync_burn("24h", since_24h, rows, force)
-        self._sync_burn("5m", since_5m, rows, force)
-        self._sync_month(month_start, rows, force)
-        self._sync_timeline(since_48h, rows, force)
-        if rows:
-            self._fold_activity(rows)
-
-        published = self._assemble(
-            self._current_pricing(), windows, now,
-            self._win, self._burn, self._month, self._timeline,
-            remote_lookup=self._remote_rows,
-            kimi_lookup=lambda since: self._sat_value(
-                "kimi", store.kimi_usage_totals, since),
-            rkimi_lookup=lambda since: self._sat_value(
-                "rkimi", store.remote_kimi_usage_totals, since),
-            provider_lookup=self._provider_rows,
-        )
-        self._rollup_cache = published
-        return published
-
-    @staticmethod
-    def _arrives_in_order(max_ts: str, rows) -> bool:
-        """True when folding `rows` (id order) extends every fold in the order
-        a full scan would use: nothing older than the folded max, and no
-        intra-batch ts inversion."""
-        if rows[0]["ts"] < max_ts:
-            return False
-        return all(rows[i]["ts"] <= rows[i + 1]["ts"] for i in range(len(rows) - 1))
-
-    def _query_window_pieces(self, since: str | None) -> dict:
-        """Fresh local aggregates for one window, shaped exactly like the
-        folded cache (raw, unrounded sums; assembly rounds, as a full scan
-        plus _row_to_totals/_merge_* would)."""
-        store = self.store
-        by_model: dict = {}
-        for row in store.usage_by_model(since):
-            by_model[row["model"]] = {
-                "input": row["input"], "output": row["output"], "cache_read": row["cache_read"],
-                "cache_write": row["cache_write"], "cost_usd": row["cost_usd"],
-                "messages": row["messages"],
-            }
-        by_project: dict = {}
-        for row in store.usage_by_project(since):
-            by_project[row["project"]] = {
-                "total": row["total"], "cost_usd": row["cost_usd"], "messages": row["messages"],
-            }
-        by_session: dict = {}
-        for row in store.usage_by_session(since):
-            by_session[row["session_id"]] = {
-                "total": row["total"], "cost_usd": row["cost_usd"], "messages": row["messages"],
-            }
-        return {
-            "since": since,
-            "max_ts": store.usage_max_ts(since or "") or "",
-            "totals": store.usage_totals_raw(since),
-            "by_model": by_model,
-            "by_project": by_project,
-            "by_session": by_session,
-            "host_totals": store.usage_totals_raw(since, host=self.host),
-            "local_host": self.host,
-        }
-
-    def _fold_window_row(self, w: dict, r) -> None:
-        _fold_totals(w["totals"], r)
-        _fold_model(w["by_model"], r)
-        _fold_total_group(w["by_project"], r["project"], r)
-        _fold_total_group(w["by_session"], r["session_id"], r)
-        if r["host"] == w["local_host"]:
-            _fold_totals(w["host_totals"], r)
-
-    def _sync_window(self, wname: str, since: str | None, rows, force: bool) -> None:
-        w = self._win.get(wname)
-        recomputed = False
-        if w is None or force:
-            w = self._query_window_pieces(since)
-            recomputed = True
-        elif since != w["since"]:
-            if (wname in ("7d", "30d") and w["since"] is not None
-                    and since > w["since"]
-                    and not self.store.usage_range_has_rows(w["since"], since)):
-                w["since"] = since  # minute crossed, nothing left the window
-            else:
-                w = self._query_window_pieces(since)
-                recomputed = True
-        if not recomputed and rows:
-            relevant = [r for r in rows if since is None or r["ts"] >= since]
-            if relevant:
-                if self._arrives_in_order(w["max_ts"], relevant):
-                    for r in relevant:
-                        self._fold_window_row(w, r)
-                    w["max_ts"] = relevant[-1]["ts"]
-                else:
-                    self._win[wname] = self._query_window_pieces(since)  # backfill: refold
-                    return
-        self._win[wname] = w
-
-    def _sync_burn(self, key: str, since: str, rows, force: bool) -> None:
-        b = self._burn.get(key)
-        if b is None or force or b["since"] != since:
-            b = {
-                "since": since,
-                "max_ts": self.store.usage_max_ts(since) or "",
-                "row": self.store.usage_totals_raw(since),
-            }
-        elif rows:
-            relevant = [r for r in rows if r["ts"] >= since]
-            if relevant:
-                if self._arrives_in_order(b["max_ts"], relevant):
-                    for r in relevant:
-                        _fold_totals(b["row"], r)
-                    b["max_ts"] = relevant[-1]["ts"]
-                else:
-                    b = {
-                        "since": since,
-                        "max_ts": self.store.usage_max_ts(since) or "",
-                        "row": self.store.usage_totals_raw(since),
-                    }
-        self._burn[key] = b
-
-    def _sync_month(self, month_start: str, rows, force: bool) -> None:
-        m = self._month
-        if m is None or force or m["since"] != month_start:
-            m = {
-                "since": month_start,
-                "max_ts": self.store.usage_max_ts(month_start) or "",
-                "row": self.store.usage_totals_raw(month_start),
-            }
-        elif rows:
-            relevant = [r for r in rows if r["ts"] >= month_start]
-            if relevant:
-                if self._arrives_in_order(m["max_ts"], relevant):
-                    for r in relevant:
-                        _fold_totals(m["row"], r)
-                    m["max_ts"] = relevant[-1]["ts"]
-                else:
-                    m = {
-                        "since": month_start,
-                        "max_ts": self.store.usage_max_ts(month_start) or "",
-                        "row": self.store.usage_totals_raw(month_start),
-                    }
-        self._month = m
-
-    def _query_timeline(self, since: str) -> dict:
-        hours: dict = {}
-        for row in self.store.usage_timeline_hourly(since):
-            hours[row["bucket"]] = {
-                "bucket": row["bucket"], "input": row["input"], "output": row["output"],
-                "cache_read": row["cache_read"], "cache_write": row["cache_write"],
-                "cost_usd": row["cost_usd"], "messages": row["messages"],
-            }
-        return {
-            "since": since,
-            "max_ts": self.store.usage_max_ts(since) or "",
-            "hours": hours,
-        }
-
-    def _sync_timeline(self, since: str, rows, force: bool) -> None:
-        t = self._timeline
-        if t is None or force or t["since"] != since:
-            t = self._query_timeline(since)
-        elif rows:
-            relevant = [r for r in rows if r["ts"] >= since]
-            if relevant:
-                if not self._arrives_in_order(t["max_ts"], relevant):
-                    self._timeline = self._query_timeline(since)
-                    return
-                for r in relevant:
-                    bucket = r["ts"][:13] + ":00:00Z"
-                    e = t["hours"].get(bucket)
-                    if e is None:
-                        e = t["hours"][bucket] = {
-                            "bucket": bucket, "input": 0, "output": 0, "cache_read": 0,
-                            "cache_write": 0, "cost_usd": 0.0, "messages": 0,
-                        }
-                    e["input"] += r["input"]
-                    e["output"] += r["output"]
-                    e["cache_read"] += r["cache_read"]
-                    e["cache_write"] += r["cache_write_5m"] + r["cache_write_1h"]
-                    e["cost_usd"] += r["cost_usd"]
-                    e["messages"] += 1
-                t["max_ts"] = relevant[-1]["ts"]
-        self._timeline = t
-
-    def _fold_activity(self, rows) -> None:
-        """The all-time per-session last-activity map, merged from new rows
-        only. Pure max semantics, so arrival order never matters; on an exact
-        ts tie the already-folded row wins (matching the store scan)."""
-        activity = self._last_activity_all
-        for r in rows:
-            sid = r["session_id"]
-            if not sid or r["is_sidechain"]:
-                continue
-            cur = activity.get(sid)
-            if cur is None or r["ts"] > cur[0]:
-                activity[sid] = (r["ts"], r["model"])
-
-    def _remote_rows(self, cols: tuple[str, ...], since: str | None) -> list:
-        key = (cols, since)
-        revision = self.store.table_revision(self._REMOTE_GROUP_TABLE[cols])
-        entry = self._remote_cache.get(key)
-        if entry is None or entry[0] != revision:
-            entry = (revision, self.store.remote_usage_grouped(cols, since_iso=since))
-            self._remote_cache[key] = entry
-            if len(self._remote_cache) > 512:  # sinces rotate every minute
-                self._remote_cache.clear()
-        return entry[1]
-
-    def _sat_value(self, kind: str, query, since: str | None):
-        """A cached satellite aggregate (kimi totals, provider rows): reused
-        while the underlying table's write revision is unchanged."""
-        revision = self.store.table_revision(self._SAT_TABLES[kind])
-        key = (kind, since)
-        entry = self._sat_cache.get(key)
-        if entry is None or entry[0] != revision:
-            entry = (revision, query(since))
-            self._sat_cache[key] = entry
-            if len(self._sat_cache) > 512:
-                self._sat_cache.clear()
-        return entry[1]
-
-    def _provider_rows(self, since: str | None) -> list:
-        local = self._sat_value("provider_local", lambda s: self.store.provider_usage_grouped(
-            ("provider", "model"), s), since)
-        remote = self._sat_value("provider_remote", lambda s: self.store.provider_usage_grouped(
-            ("provider", "model"), s, remote=True), since)
-        return list(local) + list(remote)
+            self._rollup_cache = self._compute_rollups()
+            self._rollup_key, self._rollup_at = key, self._monotonic()
+        # The session map feeds the agent cards: rebuild it every tick.
+        self._update_ctx_session_map()
+        return self._rollup_cache
 
     def _ingest(self) -> int:
         files = glob.glob(os.path.expanduser(self.projects_glob))
@@ -891,10 +556,6 @@ class UsageCollector(BaseCollector):
         }
 
     def _compute_rollups(self) -> dict:
-        """A from-scratch compute over the whole usage_events table: the
-        reference for the incremental publish and the cold path. Gathers raw
-        per-window pieces, then assembles through the same _assemble() the
-        incremental path uses."""
         pricing = self._current_pricing()
         if self.store is None:
             empty_budget = {
@@ -909,40 +570,7 @@ class UsageCollector(BaseCollector):
                 "budget": empty_budget,
             }
 
-        store = self.store
         windows = self._windows()
-        now = self._now()
-        since_48h = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        since_1h = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        since_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        since_5m = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        month_start = now.strftime("%Y-%m-01T00:00:00Z")
-
-        win = {wname: self._query_window_pieces(since) for wname, since in windows.items()}
-        burn = {
-            "1h": {"row": store.usage_totals_raw(since_1h)},
-            "24h": {"row": store.usage_totals_raw(since_24h)},
-            "5m": {"row": store.usage_totals_raw(since_5m)},
-        }
-        month = {"row": store.usage_totals_raw(month_start)}
-        timeline = self._query_timeline(since_48h)
-
-        return self._assemble(
-            pricing, windows, now, win, burn, month, timeline,
-            remote_lookup=lambda cols, since: store.remote_usage_grouped(cols, since_iso=since),
-            kimi_lookup=store.kimi_usage_totals,
-            rkimi_lookup=store.remote_kimi_usage_totals,
-            provider_lookup=lambda since: list(store.provider_usage_grouped(("provider", "model"), since))
-            + list(store.provider_usage_grouped(("provider", "model"), since, remote=True)),
-        )
-
-    def _assemble(self, pricing: dict, windows: dict, now: datetime, win: dict, burn: dict,
-                  month: dict, timeline: dict, remote_lookup, kimi_lookup, rkimi_lookup,
-                  provider_lookup) -> dict:
-        """Build the published usage.* from per-window pieces (fresh or
-        folded) plus remote/satellite aggregates. The construction -- merge
-        order, rounding, group ordering -- is identical for the from-scratch
-        and the incremental path; only where the pieces come from differs."""
         totals = {}
         by_model = []
         by_project = []
@@ -959,71 +587,70 @@ class UsageCollector(BaseCollector):
         # numbers that don't actually add up to one thing. Reported
         # explicitly in the delivery report.
         for wname, since in windows.items():
-            w = win[wname]
-            remote_model_rows = remote_lookup(("model",), since)
+            local_totals_row = self.store.usage_totals(since)
+            remote_model_rows = self.store.remote_usage_grouped(("model",), since_iso=since)
             merged_totals = _merge_totals_with_remote(
-                _row_to_totals(w["totals"]), remote_model_rows, pricing
+                _row_to_totals(local_totals_row), remote_model_rows, pricing
             )
             totals[wname] = merged_totals
 
-            local_model_rows = [
-                {"model": k, **w["by_model"][k]} for k in _sorted_group_keys(w["by_model"])
-            ]
+            local_model_rows = self.store.usage_by_model(since)
             merged_by_model = _merge_by_model(local_model_rows, remote_model_rows, pricing)
             for model, agg in merged_by_model.items():
                 by_model.append({"model": model, "window": wname, **agg})
 
-            remote_project_rows = remote_lookup(("project", "model"), since)
-            local_project_rows = [
-                {"project": k, **w["by_project"][k]} for k in _sorted_group_keys(w["by_project"])
-            ]
+            local_project_rows = self.store.usage_by_project(since)
+            remote_project_rows = self.store.remote_usage_grouped(("project", "model"), since_iso=since)
             merged_by_project = _merge_by_project(local_project_rows, remote_project_rows, pricing)
             for project, agg in merged_by_project.items():
                 by_project.append({"project": project, "window": wname, **agg})
 
-            for sid in _sorted_group_keys(w["by_session"]):
-                row = w["by_session"][sid]
+            for row in self.store.usage_by_session(since):
                 by_agent.append({
-                    "agent_id": sid, "window": wname,
+                    "agent_id": row["session_id"], "window": wname,
                     "total": row["total"], "cost_usd": round(row["cost_usd"], 6),
                 })
 
-            remote_host_rows = remote_lookup(("host", "model"), since)
-            by_host.extend(_by_host_rollup(
-                pricing, wname, self.host, w["host_totals"], remote_host_rows
-            ))
+            for entry in _by_host_rollup(self.store, since, self.host, pricing):
+                by_host.append({**entry, "window": wname})
 
+        now = self._now()
         since_48h = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        local_timeline = zero_fill_hourly(
-            [timeline["hours"][k] for k in sorted(timeline["hours"])], now, 48
+        local_timeline = self.store.usage_timeline_hourly(since_48h)
+        remote_timeline_rows = self.store.remote_usage_grouped(("hour", "model"), since_iso=since_48h)
+        timeline = _merge_timeline(
+            zero_fill_hourly(local_timeline, now, 48), remote_timeline_rows, pricing
         )
-        remote_timeline_rows = remote_lookup(("hour", "model"), since_48h)
-        timeline_out = _merge_timeline(local_timeline, remote_timeline_rows, pricing)
 
-        cost_1h = round(burn["1h"]["row"]["cost_usd"], 6)
-        cost_24h = round(burn["24h"]["row"]["cost_usd"], 6)
+        since_1h = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        since_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        since_5m = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cost_1h = self.store.usage_totals(since_1h)["cost_usd"]
+        totals_24h = self.store.usage_totals(since_24h)
+        cost_24h = totals_24h["cost_usd"]
         usd_per_hour_24h = cost_24h / 24.0
-        tokens_5m = burn["5m"]["row"]["total"]
+        tokens_5m = self.store.usage_totals(since_5m)["total"]
 
-        burn_out = {
+        burn = {
             "usd_per_hour_1h": round(cost_1h, 6),
             "usd_per_hour_24h": round(usd_per_hour_24h, 6),
             "projected_month_usd": round(usd_per_hour_24h * 24 * 30, 4),
             "tokens_per_min_5m": round(tokens_5m / 5.0, 2),
         }
 
-        today_totals = win["today"]["totals"]
-        denom = today_totals["input"] + today_totals["cache_read"]
-        cache_hit_ratio_today = round(today_totals["cache_read"] / denom, 4) if denom else 0.0
+        today_totals_row = self.store.usage_totals(windows["today"])
+        denom = today_totals_row["input"] + today_totals_row["cache_read"]
+        cache_hit_ratio_today = round(today_totals_row["cache_read"] / denom, 4) if denom else 0.0
 
         monthly_usd = pricing.get("monthly_budget_usd", 0.0)
-        spent_mtd_usd = round(month["row"]["cost_usd"], 6)
+        month_start = now.strftime("%Y-%m-01T00:00:00Z")
+        spent_mtd_usd = round(self.store.usage_totals(month_start)["cost_usd"], 6)
 
         # Budget projection: actual spend so far this calendar month, plus the
         # remainder of the month extrapolated at the current 24h burn rate.
         # This must always be >= spent_mtd_usd (a month-end projection can
         # never be below actual spend already incurred), unlike
-        # burn_out["projected_month_usd"] which is a naive full-month
+        # burn["projected_month_usd"] which is a naive full-month
         # extrapolation of the 24h rate and answers a different question.
         # Uses the same UTC calendar-month basis as spent_mtd_usd above, so
         # the two figures cannot disagree.
@@ -1044,9 +671,7 @@ class UsageCollector(BaseCollector):
             "projected_month_usd": round(budget_projected_month_usd, 4),
         }
 
-        by_provider = self._rollup_by_provider(
-            pricing, windows, totals, kimi_lookup, rkimi_lookup, provider_lookup
-        )
+        by_provider = self._rollup_by_provider(windows, totals)
 
         return {
             "totals": totals,
@@ -1055,14 +680,13 @@ class UsageCollector(BaseCollector):
             "by_agent": by_agent,
             "by_host": by_host,
             "by_provider": by_provider,
-            "timeline": timeline_out,
-            "burn": burn_out,
+            "timeline": timeline,
+            "burn": burn,
             "cache_hit_ratio_today": cache_hit_ratio_today,
             "budget": budget,
         }
 
-    def _rollup_by_provider(self, pricing: dict, windows: dict[str, str | None], totals: dict,
-                            kimi_lookup, rkimi_lookup, provider_lookup) -> list[dict]:
+    def _rollup_by_provider(self, windows: dict[str, str | None], totals: dict) -> list[dict]:
         """{provider, window, tokens, messages, cost_usd} rows -- `totals`
         (Claude's merged local+remote figures, computed above) is reused
         VERBATIM for the "claude" rows so this can never diverge from the
@@ -1074,9 +698,8 @@ class UsageCollector(BaseCollector):
         collectors/kimi.py's module docstring. Codex is priced per token from
         pricing.json (None while a model has no price) and Grok is tokens
         with cost None (collectors/provider_usage.py). Cursor keeps no local
-        usage at all, so its row is entirely None -- unknown, not zero.
-        kimi/rkimi/provider aggregates come through revision-checked lookups
-        so an unchanged satellite table is not requeried every tick."""
+        usage at all, so its row is entirely None -- unknown, not zero."""
+        pricing = self._current_pricing()
         rows: list[dict] = []
         for wname, since in windows.items():
             claude_totals = totals[wname]
@@ -1085,15 +708,27 @@ class UsageCollector(BaseCollector):
                 "tokens": claude_totals["total"], "messages": claude_totals["messages"],
                 "cost_usd": claude_totals["cost_usd"],
             })
-            local_kimi = kimi_lookup(since)
-            remote_kimi = rkimi_lookup(since)
+            if self.store is None:
+                rows.append({
+                    "provider": "kimi", "window": wname, "tokens": 0, "messages": 0, "cost_usd": None,
+                })
+                for provider in ("codex", "grok"):
+                    rows.append({
+                        "provider": provider, "window": wname, "tokens": 0, "messages": 0, "cost_usd": None,
+                    })
+                rows.append(_CURSOR_UNKNOWN | {"window": wname})
+                continue
+            local_kimi = self.store.kimi_usage_totals(since)
+            remote_kimi = self.store.remote_kimi_usage_totals(since)
             rows.append({
                 "provider": "kimi", "window": wname,
                 "tokens": local_kimi["tokens"] + remote_kimi["tokens"],
                 "messages": local_kimi["messages"] + remote_kimi["messages"],
                 "cost_usd": None,
             })
-            usage_rows = provider_lookup(since)
+            usage_rows = list(self.store.provider_usage_grouped(("provider", "model"), since)) + list(
+                self.store.provider_usage_grouped(("provider", "model"), since, remote=True)
+            )
             for provider in ("codex", "grok"):
                 mine = [r for r in usage_rows if r["provider"] == provider]
                 rows.append({
