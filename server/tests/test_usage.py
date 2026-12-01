@@ -2,6 +2,7 @@ import json
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1562,3 +1563,274 @@ async def test_a_wall_clock_step_back_cannot_freeze_the_rollups(tmp_path, tmp_st
     assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1  # inside the interval
     mono["t"] += 31
     assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 2  # interval over: rebuilt
+
+
+# -- r2: skip-rebuild key, incremental last-activity map, golden fixture -----
+#
+# The rollups stay byte-identical to base: every published cost still comes
+# from a SQL SUM inside the unchanged _compute_rollups. What changed is when
+# the rebuild runs (a skip key that offset-only ingests and deduped inserts
+# do not trip) and how the all-time last-activity map is maintained (merged
+# from rows above an id watermark -- max semantics, exact by construction).
+
+
+def _rebuild_aggregate_calls(store, monkeypatch):
+    """Count calls to the aggregate queries a rebuild issues (not the
+    per-tick ctx session map queries)."""
+    calls = {"n": 0}
+    for name in (
+        "usage_totals", "usage_by_model", "usage_by_project",
+        "remote_usage_grouped", "kimi_usage_totals", "remote_kimi_usage_totals",
+        "provider_usage_grouped", "usage_timeline_hourly",
+    ):
+        real = getattr(store, name)
+
+        def counted(*args, real=real, **kwargs):
+            calls["n"] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(store, name, counted)
+    return calls
+
+
+def test_golden_rollups_match_checked_in_fixture(tmp_path):
+    """Anchors _compute_rollups to base: the fixture was generated from base
+    583223c on this exact state (invented data with NULL session/project
+    keys, sidechain and alien-host rows, costs engineered onto 6-decimal
+    rounding ties, remote/kimi/provider rows across every window boundary).
+    Any drift in the compute path -- summation order, rounding, group
+    ordering, window math -- flips a byte here."""
+    import usage_golden_state as golden
+
+    store = golden.build_store(tmp_path)
+    collector = UsageCollector(store=store, pricing=golden.PRICING, host="localhost")
+    collector._now = lambda: golden.NOW
+    got = json.dumps(collector._compute_rollups(), sort_keys=True)
+    fixture = Path(__file__).parent / "fixtures" / "usage_rollups_golden.json"
+    want = json.dumps(json.loads(fixture.read_text()), sort_keys=True)
+    assert got == want
+
+
+@pytest.mark.asyncio
+async def test_skip_key_unchanged_tick_makes_no_rebuild_calls(tmp_path, tmp_store, monkeypatch):
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1
+
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    again = (await c.collect())["usage"]  # nothing changed, same minute
+    assert calls["n"] == 0
+    assert again["totals"]["all"]["messages"] == 1
+
+
+@pytest.mark.asyncio
+async def test_offset_only_ingest_causes_no_rebuild(tmp_path, tmp_store, monkeypatch):
+    """An ingest that only moves file offsets (a user/tool line, an mtime
+    touch) commits no usage rows: the watermark and every table revision
+    stay put, so the skip key is unchanged and no rebuild is owed -- not
+    even after the throttle interval has expired. (Review finding 2.)"""
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0
+    mono = {"t": 1000.0}
+    c._monotonic = lambda: mono["t"]
+    assert (await c.collect())["usage"]["totals"]["all"]["messages"] == 1
+
+    # what _ingest does for a file whose new bytes produced no usage rows:
+    # rows empty, one offset moved, in one transaction
+    tmp_store.apply_ingest([], [(str(tmp_path / "proj" / "f.jsonl"), 7, 120, 1700000000.0)])
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    mono["t"] += 61  # throttle interval expired; key is what must gate this
+    out = await c.collect()
+    assert calls["n"] == 0
+    assert c.rebuild_count == 1
+    assert out["usage"]["totals"]["all"]["messages"] == 1
+
+
+@pytest.mark.asyncio
+async def test_new_row_rebuilds_and_matches_fresh(tmp_path, tmp_store, monkeypatch):
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    path = tmp_path / PROJ_DIR / f"{PARENT}.jsonl"
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0
+    mono = {"t": 1000.0}
+    c._monotonic = lambda: mono["t"]
+    await c.collect()
+
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    with path.open("a") as f:
+        f.write(_assistant_line("m2", "2026-10-01T10:05:00.000Z") + "\n")
+    mono_then = c._rollup_at
+    mono["t"] += 61  # the watermark moved: a rebuild is owed once the interval allows
+    out = await c.collect()
+    assert calls["n"] > 0
+    assert c.rebuild_count == 2
+    assert c._rollup_at > mono_then
+    ref = UsageCollector(store=tmp_store, pricing=_simple_pricing())
+    ref._now = lambda: now
+    assert out["usage"] == ref._compute_rollups()
+
+
+@pytest.mark.asyncio
+async def test_recost_rebuilds_the_publish(tmp_store, monkeypatch):
+    """recost_all is the only in-place UPDATE of usage_events; its revision
+    bump must move the skip key even though the id watermark does not."""
+    tmp_store.insert_usage_events([_opus_row("r1", 1.0)])
+    c = UsageCollector(store=tmp_store, pricing=_simple_pricing())
+    c.rollup_interval_s = 60.0
+    c._now = lambda: datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    first = c._rollup_and_update_ctx()
+    assert first["totals"]["all"]["cost_usd"] != 0.5
+
+    n = tmp_store.recost_all(lambda *a: 0.5)
+    assert n == 1
+    mono = {"t": c._rollup_at + 61}  # interval expired: the revision bump must rebuild
+    c._monotonic = lambda: mono["t"]
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    out = c._rollup_and_update_ctx()
+    assert calls["n"] > 0
+    assert out["totals"]["all"]["cost_usd"] == 0.5
+    ref = UsageCollector(store=tmp_store, pricing=_simple_pricing())
+    ref._now = lambda: datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    assert out == ref._compute_rollups()
+
+
+@pytest.mark.asyncio
+async def test_remote_upsert_rebuilds_the_publish(tmp_store, monkeypatch):
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    c = UsageCollector(store=tmp_store, pricing=_simple_pricing())
+    c.rollup_interval_s = 60.0
+    c._now = lambda: now
+    c._rollup_and_update_ctx()
+
+    tmp_store.upsert_remote_usage_buckets([dict(
+        host="host-b", hour="2026-10-01T10", model="claude-opus-5", project="p",
+        input=0, output=100, cache_read=0, cache_write_5m=0, cache_write_1h=0, messages=1,
+    )])
+    mono = {"t": c._rollup_at + 61}  # interval expired: the remote revision must rebuild
+    c._monotonic = lambda: mono["t"]
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    out = c._rollup_and_update_ctx()
+    assert calls["n"] > 0
+    assert out["totals"]["all"]["output"] == 100
+    ref = UsageCollector(store=tmp_store, pricing=_simple_pricing())
+    ref._now = lambda: now
+    assert out == ref._compute_rollups()
+
+
+@pytest.mark.asyncio
+async def test_day_rollover_and_minute_flip_rebuild(tmp_path, tmp_store, monkeypatch):
+    now = datetime(2026, 10, 1, 23, 59, 30, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T23:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 60.0
+    mono = {"t": 1000.0}
+    c._monotonic = lambda: mono["t"]
+    await c.collect()
+
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    # a local-day rollover rebuilds at once, even inside the interval
+    c._now = lambda: datetime(2026, 10, 2, 0, 0, 10, tzinfo=UTC)
+    out = await c.collect()
+    assert calls["n"] > 0
+    assert out["usage"]["totals"]["today"]["messages"] == 0
+
+    # a minute flip with the interval expired rebuilds too
+    calls["n"] = 0
+    c._now = lambda: datetime(2026, 10, 2, 0, 1, 15, tzinfo=UTC)
+    mono["t"] += 61
+    await c.collect()
+    assert calls["n"] > 0
+
+
+@pytest.mark.asyncio
+async def test_pricing_reload_rebuilds_the_publish(tmp_path, tmp_store, monkeypatch):
+    """A hot pricing reload changes remote/provider costing and budget
+    figures; the pricing fingerprint in the skip key must catch it."""
+    now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
+    glob_ = _make_tree(tmp_path, main_lines=[_assistant_line("m1", "2026-10-01T10:00:00.000Z")])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    c.rollup_interval_s = 0.0  # no throttle: the key alone must gate
+    await c.collect()
+
+    calls = _rebuild_aggregate_calls(tmp_store, monkeypatch)
+    c._pricing = {**_simple_pricing(), "monthly_budget_usd": 123.0}
+    out = await c.collect()
+    assert calls["n"] > 0
+    assert out["usage"]["budget"]["monthly_usd"] == 123.0
+
+
+@pytest.mark.asyncio
+async def test_incremental_last_activity_map_matches_full_scan(tmp_path, tmp_store):
+    """The all-time last-activity map is the one incrementally maintained
+    aggregate: cold start does the single unbounded scan, later rebuilds
+    merge rows above the id watermark. Max semantics make it exact for any
+    arrival order -- including backfills, exact-ts ties (the first-folded row
+    wins, matching the ROW_NUMBER scan) and sidechain rows (never mapped)."""
+    now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    proj = tmp_path / PROJ_DIR
+    glob_ = _make_tree(tmp_path, main_lines=[
+        _assistant_line("t1", "2026-10-01T10:00:00.000Z", session="s-tie"),
+        _assistant_line("tm", "2026-10-05T10:00:00.000Z", session="s-mid"),
+    ])
+    c = _usage_collector(tmp_store, glob_, now=now)
+    await c.collect()
+
+    def full_scan():
+        return {
+            r["session_id"]: (r["ts"], r["model"])
+            for r in tmp_store.usage_last_activity_by_session()
+        }
+
+    assert c._last_activity_all == full_scan()
+    # the unbounded ROW_NUMBER scan must never run again after cold start
+    unbounded = []
+
+    def trace(q):
+        if "ROW_NUMBER" in q and "ts >=" not in q:
+            unbounded.append(q)
+
+    tmp_store._conn.set_trace_callback(trace)
+    try:
+        inserts = [
+            _assistant_line("t3", "2026-10-02T09:00:00.000Z", session="s-backfill"),
+            _assistant_line("t4", "2026-10-10T11:00:00.000Z", session="s-tie"),
+            json.dumps({**json.loads(_assistant_line("t5", "2026-10-10T11:00:00.000Z", session="s-tie")),
+                        "message": {"id": "t5", "model": "claude-haiku-5", "usage": {
+                            "input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0,
+                            "cache_creation_input_tokens": 0}}}),
+            _assistant_line("t6", "2026-10-10T11:30:00.000Z", session="s-new", sidechain=True),
+            _assistant_line("t7", "2026-10-10T11:45:00.000Z", session="s-another"),
+        ]
+        with (proj / f"{PARENT}.jsonl").open("a") as f:
+            for line in inserts:
+                f.write(line + "\n")
+        await c.collect()
+        await c.collect()  # idle tick: still no unbounded scan
+    finally:
+        tmp_store._conn.set_trace_callback(None)
+    assert unbounded == []
+    assert c._last_activity_all == full_scan()
+
+
+def test_rebuild_plans_use_the_ts_index_not_a_full_scan(tmp_store):
+    """The two plan fixes: with a `since` bound the planner walked the whole
+    table through the project/host index for these. EXPLAIN must show the ts
+    index for every since-bounded aggregate."""
+    tmp_store.insert_usage_events([_opus_row("a", 1.0)])
+    seen: list[str] = []
+    tmp_store._conn.set_trace_callback(seen.append)
+    since = "2026-09-17T00:00:00Z"
+    tmp_store.usage_by_project(since)
+    tmp_store.usage_totals(since)
+    tmp_store.usage_totals(since, host="some-host")
+    tmp_store._conn.set_trace_callback(None)
+    queries = [q for q in seen if q.lstrip().upper().startswith("SELECT") and "usage_events" in q]
+    assert len(queries) == 3
+    for q in queries:
+        plan = " ".join(r[3] for r in tmp_store._conn.execute("EXPLAIN QUERY PLAN " + q))
+        assert "idx_usage_events_ts" in plan, plan
