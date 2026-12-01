@@ -57,6 +57,14 @@
   "refresh_preset": "normal",
   "allow_config_writes": true,
   "modules": {
+    "fleet_health": {
+      "enabled": false,
+      "backup_freshness_path": "",
+      "deploy_drift_path": "",
+      "deploy_drift_json_path": "",
+      "red_after_h": 36,
+      "stale_after_h": 26
+    },
     "infrastructure": {"enabled": false, "book_slug": "infrastructure", "stale_after_days": 90},
     "workflow": {"enabled": false, "policy_book_slug": "workflow-policy-projections", "availability_ttl_s": 1800, "owner_reported": []},
     "context": {"enabled": false, "projects_book_slug": "projects", "runbooks_book_slug": "runbooks", "max_bytes": 16384, "cache_ttl_s": 60},

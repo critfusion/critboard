@@ -1,0 +1,219 @@
+"""Invented fleet inputs; no machine-local data is used here."""
+import json
+from pathlib import Path
+
+import pytest
+
+from critdash.collectors.fleet_health import FleetHealthCollector
+from critdash.modules import module_config
+from critdash.state import SnapshotStore
+
+CHECK = 1793505600
+STAMP = "2026-11-01T04:00:00Z"
+OLD_STAMP = "2026-11-01T03:00:00Z"
+SHA = "a" * 40
+DIGEST = "b" * 64
+
+
+def backup_row(**changes):
+    return {"chain": "example-chain", "newest_epoch": CHECK - 36 * 3600,
+            "newest_utc": "2026-10-30T16:00:00Z", "bytes": 100,
+            "age_h": 36, "max_h": 24, "min_bytes": 10, "status": "STALE",
+            "parked": False, **changes}
+
+
+def write_backup(tmp_path, rows=None):
+    path = tmp_path / "backups.json"
+    path.write_text(json.dumps({"checked_utc": STAMP, "checked_epoch": CHECK,
+                                "ok": False, "red": 1,
+                                "rows": rows if rows is not None else [backup_row()]}))
+    return path
+
+
+def line(stamp=STAMP, service="example-service", state="OK", live=SHA):
+    return f"{stamp}\t{service}\t{state}\tlive={live}\talerted={SHA}\t/path/to/private-detail\n"
+
+
+def collector(tmp_path, **cfg):
+    return FleetHealthCollector(config={
+        "backup_freshness_path": str(tmp_path / "backups.json"),
+        "deploy_drift_path": str(tmp_path / "deploy.tsv"), **cfg,
+    })
+
+
+async def test_backup_preserves_stable_timestamps_missing_and_parked(tmp_path):
+    write_backup(tmp_path, [backup_row(), backup_row(chain="example-missing", newest_epoch=0,
+                                                   status="MISSING", parked=True)])
+    result = (await collector(tmp_path).collect())["fleet_health"]
+    assert result["red_after_h"] == 36
+    assert result["stale_after_h"] == 26
+    assert result["backups"]["available"] is True
+    assert result["backups"]["checked_epoch"] == CHECK
+    assert result["backups"]["rows"] == [
+        {"chain": "example-chain", "newest_epoch": CHECK - 36 * 3600,
+         "status": "STALE", "parked": False},
+        {"chain": "example-missing", "newest_epoch": 0, "status": "MISSING", "parked": True},
+    ]
+
+
+async def test_latest_tsv_block_and_image_digest(tmp_path):
+    (tmp_path / "deploy.tsv").write_text(line(OLD_STAMP, "example-old", "ERROR") +
+                                         line(live=DIGEST) + line(service="example-second", state="DRIFT"))
+    section = (await collector(tmp_path).collect())["fleet_health"]["deploys"]
+    assert section["available"] is True
+    assert section["checked_epoch"] == CHECK
+    assert [r["service"] for r in section["rows"]] == ["example-second", "example-service"]
+    row = section["rows"][1]
+    assert row["live_sha"] == DIGEST
+    assert row["comparison"] == "last_deploy"
+    assert row["checked_epoch"] == CHECK
+    assert "private-detail" not in json.dumps(section)
+
+
+@pytest.mark.parametrize("bad", ["malformed", line(state="UNKNOWN"), line(live="not-a-sha"),
+                                    line(stamp="invalid"), line().replace("live=", "other=")])
+async def test_malformed_tsv_is_unavailable(tmp_path, bad):
+    (tmp_path / "deploy.tsv").write_text(line(OLD_STAMP) + bad)
+    section = (await collector(tmp_path).collect())["fleet_health"]["deploys"]
+    assert section["available"] is False
+    assert "malformed" in section["error"]
+    assert section["rows"] == []
+
+
+async def test_tail_is_bounded_and_drops_partial_first_line(tmp_path):
+    (tmp_path / "deploy.tsv").write_text("x" * 70000 + "\n" + line())
+    section = (await collector(tmp_path).collect())["fleet_health"]["deploys"]
+    assert section["available"] is True
+    assert len(section["rows"]) == 1
+
+
+@pytest.mark.parametrize("payload", [[], {}, {"checked_epoch": True, "rows": []},
+    {"checked_epoch": CHECK, "rows": [backup_row(parked="false")]},
+    {"checked_epoch": CHECK, "rows": [backup_row(newest_epoch=-1)]},
+    {"checked_epoch": CHECK, "rows": [backup_row(status="wrong")]},
+    {"checked_epoch": CHECK, "rows": [backup_row(chain=[])]},
+])
+async def test_malformed_backup_is_unavailable(tmp_path, payload):
+    (tmp_path / "backups.json").write_text(json.dumps(payload))
+    (tmp_path / "deploy.tsv").write_text(line())
+    data = (await collector(tmp_path).collect())["fleet_health"]
+    assert data["backups"]["available"] is False
+    assert data["deploys"]["available"] is True
+
+
+async def test_missing_unreadable_and_invalid_json_do_not_leak_paths(tmp_path, monkeypatch):
+    c = collector(tmp_path)
+    data = (await c.collect())["fleet_health"]
+    assert data["backups"]["error"] == "file missing"
+    assert data["deploys"]["error"] == "file missing"
+    (tmp_path / "backups.json").write_text("{")
+    assert (await c.collect())["fleet_health"]["backups"]["error"] == "malformed JSON"
+    def denied(*args, **kwargs):
+        raise PermissionError("/path/to/private-file")
+    monkeypatch.setattr(Path, "open", denied)
+    data = (await c.collect())["fleet_health"]
+    assert data["backups"]["error"] == "file unreadable"
+    assert data["deploys"]["error"] == "file unreadable"
+    assert "private-file" not in json.dumps(data)
+
+
+def json_drift(**changes):
+    return {"service": "example-service", "state": "OK", "live_sha": SHA,
+            "alerted_sha": SHA, "main_sha": "c" * 40, "main_behind": True,
+            "source": "/path/to/private-source", "checked_at": STAMP, **changes}
+
+
+async def test_preferred_json_and_third_party_comparison(tmp_path):
+    (tmp_path / "deploy.tsv").write_text("bad tsv")
+    path = tmp_path / "deploy.json"
+    path.write_text(json.dumps([json_drift(), json_drift(service="example-image", main_sha=None,
+                                                       main_behind=False, live_sha=DIGEST)]))
+    data = (await collector(tmp_path, deploy_drift_json_path=str(path)).collect())["fleet_health"]["deploys"]
+    assert data["available"] is True
+    assert data["checked_epoch"] == CHECK
+    rows = {r["service"]: r for r in data["rows"]}
+    assert rows["example-service"]["comparison"] == "main"
+    assert rows["example-service"]["main_behind"] is True
+    assert rows["example-image"]["comparison"] == "last_deploy"
+    assert "source" not in rows["example-service"]
+
+
+async def test_missing_json_falls_back_but_malformed_json_does_not(tmp_path):
+    (tmp_path / "deploy.tsv").write_text(line())
+    path = tmp_path / "deploy.json"
+    c = collector(tmp_path, deploy_drift_json_path=str(path))
+    assert (await c.collect())["fleet_health"]["deploys"]["available"] is True
+    path.write_text("{")
+    assert (await c.collect())["fleet_health"]["deploys"]["available"] is False
+    path.write_text(json.dumps([json_drift(main_behind="true")]))
+    assert (await c.collect())["fleet_health"]["deploys"]["available"] is False
+
+
+async def test_unchanged_file_emits_no_patch(tmp_path):
+    write_backup(tmp_path)
+    (tmp_path / "deploy.tsv").write_text(line())
+    c = collector(tmp_path)
+    snap = SnapshotStore("example-host")
+    q = snap.subscribe()
+    first = (await c.collect())["fleet_health"]
+    snap.update_path("fleet_health", first)
+    assert q.get_nowait()[0] == "patch"
+    snap.update_path("fleet_health", (await c.collect())["fleet_health"])
+    assert q.empty()
+    assert snap.seq == 1
+
+
+@pytest.mark.parametrize("flag", [False, "true", 1, None])
+def test_module_requires_boolean_true(flag):
+    assert module_config({"modules": {"fleet_health": {"enabled": flag}}}, "fleet_health") is None
+
+
+def test_module_is_known():
+    assert module_config({"modules": {"fleet_health": {"enabled": True}}}, "fleet_health") is not None
+
+
+@pytest.mark.parametrize("value", [None, "36", True, -1, float("nan"), float("inf"), 10 ** 400])
+async def test_bad_thresholds_use_defaults(tmp_path, value):
+    data = (await collector(tmp_path, red_after_h=value, stale_after_h=value).collect())["fleet_health"]
+    assert data["red_after_h"] == 36
+    assert data["stale_after_h"] == 26
+
+
+async def test_unreadable_json_falls_back_to_tsv(tmp_path, monkeypatch):
+    (tmp_path / "deploy.tsv").write_text(line())
+    path = tmp_path / "deploy.json"
+    original = Path.open
+    def deny_json(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("private detail")
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", deny_json)
+    c = collector(tmp_path, deploy_drift_json_path=str(path))
+    section = (await c.collect())["fleet_health"]["deploys"]
+    assert section["available"] is True
+    assert section["rows"][0]["comparison"] == "last_deploy"
+
+
+async def test_deeply_nested_json_is_unavailable(tmp_path):
+    (tmp_path / "backups.json").write_text("[" * 2000 + "]" * 2000)
+    section = (await collector(tmp_path).collect())["fleet_health"]["backups"]
+    assert section["available"] is False
+    assert section["error"].startswith("malformed")
+
+
+@pytest.mark.parametrize("flag", [False, "true", 1, None, True])
+def test_collector_registration_is_opt_in(tmp_path, monkeypatch, tmp_store, flag):
+    from critdash import wiring
+    from critdash.config import Config
+    from critdash.ctx import AppContext
+
+    monkeypatch.setattr(wiring, "_wire_beads", lambda *args: (lambda: "", ""))
+    monkeypatch.setattr(wiring, "_register_local_collectors", lambda *args, **kwargs: None)
+    monkeypatch.setattr(wiring, "_register_analytics_collectors", lambda *args, **kwargs: None)
+    config = Config(sources={"modules": {"fleet_health": {"enabled": flag}},
+                             "collectors": {"dispatch": {"enabled": False}, "remote": {"enabled": False}}})
+    wired = wiring.wire_collectors(config, tmp_store, AppContext(config=config, store=tmp_store),
+                                   SnapshotStore("example-host"))
+    assert ("fleet_health" in wired.scheduler._states) is (flag is True)
+    if flag is True:
+        assert wired.scheduler._states["fleet_health"].collector.interval_s == 60

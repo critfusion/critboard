@@ -350,5 +350,20 @@
         "h": 8
       }
     }
-  ]
+  ],
+  "optional_panels": {
+    "fleet_health": {
+      "id": "fleet_health",
+      "type": "fleet_health",
+      "title": "Fleet health",
+      "x": 0,
+      "y": 50,
+      "w": 12,
+      "h": 6,
+      "options": {},
+      "mobile": {
+        "order": 1.5
+      }
+    }
+  }
 }

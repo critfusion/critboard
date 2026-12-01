@@ -27,7 +27,10 @@ import host_health from "./widgets/host_health.js";
 import usage_history from "./widgets/usage_history.js";
 import provider_quota from "./widgets/provider_quota.js";
 
+import fleet_health from "./widgets/fleet_health.js";
+
 const registry = {
+  fleet_health,
   agent_grid,
   bead_board,
   bead_table,
@@ -58,6 +61,7 @@ const registry = {
 // path lands. Conservative (over-inclusive) is fine; missing an entry just
 // means that widget re-renders on every patch, which is harmless.
 export const dependencies = {
+  fleet_health: ["fleet_health"],
   agent_grid: ["agents"],
   bead_board: ["beads", "dispatch"],
   bead_table: ["beads", "dispatch"],

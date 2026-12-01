@@ -16,6 +16,7 @@ from .collectors.beads import BeadsCollector
 from .collectors.beads import availability_issue as beads_availability_issue
 from .collectors.dispatch import DispatchCollector
 from .collectors.dispatch import availability_issue as dispatch_availability_issue
+from .collectors.fleet_health import FleetHealthCollector
 from .collectors.kimi import KimiCollector
 from .collectors.productivity import ProductivityCollector
 from .collectors.provider_usage import ProviderUsageCollector
@@ -26,6 +27,7 @@ from .collectors.usage import UsageCollector
 from .collectors.worktrees import WorktreesCollector
 from .config import Config
 from .ctx import AppContext
+from .modules import module_config
 from .state import SnapshotStore
 from .store import Store
 
@@ -131,6 +133,10 @@ def wire_collectors(config: Config, store: Store, app_ctx: AppContext, snap: Sna
         logger.info("collector %s: inactive (%s: %s)", name, report_issue.reason_code, report_issue.detail)
         if override is not False:
             _redetect_specs.append({"name": name, "detect": detect_fn, "build": build_fn})
+
+    fleet_health = module_config(config.sources, "fleet_health")
+    if fleet_health is not None:
+        scheduler.register(FleetHealthCollector(ctx=app_ctx, config=fleet_health))
 
     repo_roots = config.sources.get("repo_roots", [])
 

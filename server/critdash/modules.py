@@ -12,7 +12,7 @@ from __future__ import annotations
 # Nav order. "live" is not a module; it is always present.
 # "context" is an API-only module (GET /api/context): it has no view, so the
 # web nav ignores it.
-KNOWN_MODULES = ("infrastructure", "workflow", "knowledge", "context")
+KNOWN_MODULES = ("infrastructure", "workflow", "knowledge", "context", "fleet_health")
 
 
 def module_config(sources: dict, name: str) -> dict | None:

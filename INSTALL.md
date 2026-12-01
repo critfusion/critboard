@@ -728,6 +728,40 @@ curl -s "http://127.0.0.1:9999/api/context?project=<slug>" | head -c 600
    `degraded` says which. See SPEC.md, "Context endpoint", for every field
    and the data boundary.
 
+### 9e. Fleet health (optional, read-only)
+
+To add backup freshness and deploy drift to the Live view, add this block
+under `modules` in the local `config/sources.json`:
+
+```json
+"fleet_health": {
+  "enabled": true,
+  "backup_freshness_path": "/path/to/backup-freshness.json",
+  "deploy_drift_path": "/path/to/deploy-drift.tsv",
+  "deploy_drift_json_path": "",
+  "red_after_h": 36,
+  "stale_after_h": 26
+}
+```
+
+Restart the server and reload the page. The card is added even if your saved
+layout predates this module. Move or hide a saved panel of type `fleet_health`
+through `config/layout.json`; its settings override the optional template.
+Turn `enabled` off and restart to remove the card and stop reading the files.
+
+The producer owns these files; CritBoard only reads them. Backup age advances
+in the browser. A parked backup is grey and does not count as red. Stale
+producer checks are labeled separately from old backups.
+
+TSV drift compares against the last deploy. If your producer supplies the
+JSON array described in SPEC.md, set `deploy_drift_json_path` to prefer it:
+that source can compare against main and mark merged-but-undeployed changes
+amber. A null main hash falls back to the last-deploy comparison. An
+unreadable JSON path falls back to TSV; malformed readable JSON is unavailable.
+Detail/source fields and filesystem paths are not shown on the card.
+Keep all real paths and names in local config and source files, never in the
+tracked example files. No files or services are modified by this module.
+
 ## Running it day to day
 
 | Command | What it does |

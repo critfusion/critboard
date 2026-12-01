@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 
@@ -10,11 +11,39 @@ from fastapi.responses import JSONResponse
 
 from .. import quota
 from .. import settings as settings_mod
+from ..config import DASHBOARD_ROOT
 from ..config_schema import validate_layout, validate_theme
+from ..modules import module_config
 from . import Deps
 from ._common import _atomic_write_json, _check_config_writes_allowed, _read_config_body, _safe_config_path
 
 logger = logging.getLogger("critdash")
+
+
+def _fleet_health_layout(layout: dict, sources: dict) -> dict:
+    """Project an optional card without rewriting a user's saved layout."""
+    result = copy.deepcopy(layout)
+    panels = result.get("panels", [])
+    if module_config(sources, "fleet_health") is None:
+        result["panels"] = [p for p in panels if p.get("type") != "fleet_health"]
+        return result
+    if any(p.get("type") == "fleet_health" for p in panels):
+        return result
+    template = result.get("optional_panels", {}).get("fleet_health")
+    if template is None:
+        with (DASHBOARD_ROOT / "config/layout.example.json").open() as f:
+            template = json.load(f)["optional_panels"]["fleet_health"]
+    card = copy.deepcopy(template)
+    columns = result.get("grid", {}).get("columns", 12)
+    card["w"] = min(card["w"], columns)
+    card["x"] = min(card["x"], columns - card["w"])
+    # Keep existing desktop placements intact when upgrading a saved layout.
+    card["y"] = max(card.get("y", 0), max((p.get("y", 0) + p.get("h", 1) for p in panels), default=0))
+    used_ids = {p.get("id") for p in panels}
+    while card["id"] in used_ids:
+        card["id"] += "_module"
+    result["panels"] = [*panels, card]
+    return result
 
 
 def register(app: FastAPI, d: Deps) -> None:
@@ -31,7 +60,7 @@ def register(app: FastAPI, d: Deps) -> None:
         if not config.layout_path.exists():
             raise HTTPException(status_code=404, detail="config/layout.json not found")
         with config.layout_path.open() as f:
-            return JSONResponse(json.load(f))
+            return JSONResponse(_fleet_health_layout(json.load(f), config.sources))
 
     @app.get("/config/theme.json")
     @app.get("/api/config/theme")
