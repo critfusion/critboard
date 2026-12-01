@@ -110,3 +110,28 @@ def test_merged_disabled_panel_must_still_fit_grid(layout_api):
     edited["grid"]["columns"] = 4
     assert client.post("/api/config/layout", json=edited).status_code == 400
     assert json.loads(config.layout_path.read_text()) == doc
+
+
+def test_only_disabled_panel_survives_unrelated_save(layout_api):
+    client, config = layout_api
+    config.sources["modules"] = {"fleet_health": {"enabled": True}}
+    doc = saved_layout()
+    doc["panels"] = doc["panels"][1:]
+    assert client.post("/api/config/layout", json=doc).status_code == 200
+    config.sources["modules"]["fleet_health"]["enabled"] = False
+    edited = client.get("/api/config/layout").json()
+    assert edited["panels"] == []
+    edited["title"] = "Edited title"
+    assert client.post("/api/config/layout", json=edited).status_code == 200
+    config.sources["modules"]["fleet_health"]["enabled"] = True
+    restored = client.get("/api/config/layout").json()
+    assert restored["title"] == "Edited title"
+    assert restored["panels"] == doc["panels"]
+
+
+def test_empty_layout_without_recoverable_panels_is_rejected(layout_api):
+    client, config = layout_api
+    doc = saved_layout()
+    doc["panels"] = []
+    assert client.post("/api/config/layout", json=doc).status_code == 400
+    assert not config.layout_path.exists()

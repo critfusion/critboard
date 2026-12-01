@@ -75,7 +75,9 @@ def register(app: FastAPI, d: Deps) -> None:
         _check_config_writes_allowed(config)
         body = await _read_config_body(request)
         errors = validate_layout(body)
-        if errors:
+        # An empty projection may still have saved disabled panels. Defer
+        # rejection until restoration; the complete document is validated below.
+        if errors and not (isinstance(body, dict) and body.get("panels") == []):
             raise HTTPException(status_code=400, detail={"errors": errors})
         path = _safe_config_path(config.layout_path, config.config_dir)
         try:
@@ -90,9 +92,9 @@ def register(app: FastAPI, d: Deps) -> None:
                     if (kind in KNOWN_MODULES and module_config(config.sources, kind) is None
                             and panel["id"] not in posted_ids):
                         body["panels"].append(panel)
-                errors = validate_layout(body)
-                if errors:
-                    raise HTTPException(status_code=400, detail={"errors": errors})
+            errors = validate_layout(body)
+            if errors:
+                raise HTTPException(status_code=400, detail={"errors": errors})
             _atomic_write_json(path, body)
         except (OSError, ValueError):
             # Never echo a filesystem path back to the browser (briefing's
