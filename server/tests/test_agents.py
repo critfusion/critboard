@@ -640,6 +640,70 @@ def _fake_herdr_exec(monkeypatch, agents_json):
 
 
 @pytest.mark.asyncio
+async def test_collect_keeps_status_age_per_sessionless_pane(monkeypatch, tmp_store):
+    raw = [
+        {"pane_id": "pane-a", "cwd": "/project", "agent_status": "working"},
+        {"pane_id": "pane-b", "cwd": "/project", "agent_status": "idle"},
+    ]
+    _fake_herdr_exec(monkeypatch, raw)
+    collector = AgentsCollector(store=tmp_store)
+    times = iter([
+        "2026-01-01T00:00:00Z", "2026-01-01T00:00:05Z", "2026-01-01T00:00:10Z",
+    ])
+    monkeypatch.setattr(agents_mod, "now_iso", lambda: next(times))
+
+    first = (await collector.collect())["agents"]
+    second = (await collector.collect())["agents"]
+    assert [a["status"] for a in first] == ["working", "idle"]
+    assert [a["status_since"] for a in first] == ["2026-01-01T00:00:00Z"] * 2
+    assert second == first
+    assert all("_status_key" not in a for a in second)
+
+    # A real transition resets only that pane, even if enumeration order changes.
+    raw[0]["agent_status"] = "idle"
+    raw.reverse()
+    third = {a["pane"]: a for a in (await collector.collect())["agents"]}
+    assert third["pane-a"]["status_since"] == "2026-01-01T00:00:10Z"
+    assert third["pane-b"]["status_since"] == "2026-01-01T00:00:00Z"
+
+
+@pytest.mark.asyncio
+async def test_collect_ignores_legacy_cwd_history_for_sessionless_panes(monkeypatch, tmp_store):
+    old_ts, new_ts = "2025-12-31T00:00:00Z", "2026-01-01T00:00:00Z"
+    # The cache is not restored from SQLite, but existing rows must stay readable.
+    tmp_store.add_agent_status(old_ts, "/project", "idle")
+    tmp_store.add_agent_status(old_ts, "session-a", "working")
+    before = [dict(row) for row in tmp_store.agent_status_history("")]
+    _fake_herdr_exec(monkeypatch, [
+        {"pane_id": "pane-a", "cwd": "/project", "agent_status": "idle"},
+        {"pane_id": "pane-b", "cwd": "/project", "agent_status": "working"},
+    ])
+    monkeypatch.setattr(agents_mod, "now_iso", lambda: new_ts)
+    collector = AgentsCollector(store=tmp_store)
+    collector._status_since["/project"] = ("idle", old_ts)
+
+    agents = (await collector.collect())["agents"]
+    assert [a["status_since"] for a in agents] == [new_ts, new_ts]
+    assert [dict(row) for row in tmp_store.agent_status_history("")] == before
+    assert tmp_store.recent_events() == []
+
+
+def test_herdr_status_key_scopes_panes_without_changing_session_or_cwd_fallback():
+    def key(host, pane, cwd="/project", session=None):
+        return agents_mod._build_herdr_agent({
+            "pane_id": pane, "cwd": cwd, "agent_session": {"value": session},
+        }, [], host, {})["_status_key"]
+
+    assert key("a", "pane-a") != key("a", "pane-b")
+    assert key("a", "pane-a") != key("b", "pane-a")
+    assert key("a", "pane-a") == key("a", "pane-a", cwd="/other-project")
+    assert key("a", "b:c") != key("a:b", "c")
+    assert key("a", "pane-a", session="session-a") == "session-a"
+    assert key("a", None) == "/project"
+    assert key("a", "") == "/project"
+
+
+@pytest.mark.asyncio
 async def test_collect_surfaces_session_only_agent_invisible_to_herdr(monkeypatch, tmp_path):
     # Reproduces Bug 2: herdr returns no agents (as on host-c), but a real
     # session's jsonl is being written to -- it must still show up.
