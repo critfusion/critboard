@@ -51,8 +51,24 @@ def _integer(value, *, positive=False) -> bool:
     return type(value) is int and value >= (1 if positive else 0) and value <= 253402300799
 
 
+def _utf8(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def _safe_strings(row: dict) -> bool:
+    # Include metadata that is deliberately not published (source/detail), so
+    # future fields cannot accidentally carry a lone surrogate into a snapshot.
+    return all(_utf8(value) for value in row.values() if isinstance(value, str))
+
+
 def _name(value) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and len(value) <= 256
+    return _utf8(value) and bool(value.strip()) and len(value) <= 256
 
 
 def _state(value) -> bool:
@@ -64,7 +80,7 @@ def _sha(value) -> bool:
 
 
 def _epoch(value) -> float:
-    if not isinstance(value, str):
+    if not _utf8(value):
         raise ValueError("invalid timestamp")
     stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if stamp.tzinfo is None:
@@ -85,7 +101,7 @@ def _backups(raw) -> dict:
     result = []
     names = set()
     for row in rows:
-        if (not isinstance(row, dict) or not _name(row.get("chain"))
+        if (not isinstance(row, dict) or not _safe_strings(row) or not _name(row.get("chain"))
                 or not _integer(row.get("newest_epoch"))
                 or row.get("status") not in _BACKUP_STATES
                 or type(row.get("parked")) is not bool or row["chain"] in names):
@@ -110,7 +126,7 @@ def _deploy_json(raw) -> dict:
     rows = []
     names = set()
     for row in data:
-        if (not isinstance(row, dict) or not _name(row.get("service"))
+        if (not isinstance(row, dict) or not _safe_strings(row) or not _name(row.get("service"))
                 or not _state(row.get("state")) or not _sha(row.get("live_sha"))
                 or not _sha(row.get("alerted_sha"))
                 or (row.get("main_sha") is not None and not _sha(row["main_sha"]))

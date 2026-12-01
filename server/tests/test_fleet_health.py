@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import pytest
+from starlette.responses import JSONResponse
 
 from critdash.collectors.fleet_health import FleetHealthCollector
 from critdash.modules import module_config
@@ -261,3 +262,45 @@ async def test_bad_json_row_cannot_hide_other_services(tmp_path):
     section = (await c.collect())["fleet_health"]["deploys"]
     assert section["available"] is True
     assert [r["service"] for r in section["rows"]] == ["example-second"]
+
+
+@pytest.mark.parametrize("field", ["service", "state", "live_sha", "alerted_sha", "main_sha",
+                                  "checked_at", "source", "detail"])
+async def test_surrogate_deploy_fields_cannot_break_snapshot(tmp_path, field):
+    write_backup(tmp_path)
+    bad = STAMP.replace("T", "\ud800") if field == "checked_at" else "example-\ud800"
+    path = tmp_path / "deploy.json"
+    path.write_text(json.dumps([json_drift(**{field: bad}), json_drift(service="example-good")]))
+    c = collector(tmp_path, deploy_drift_json_path=str(path))
+    snap = SnapshotStore("example-host")
+    snap.update_path("fleet_health", (await c.collect())["fleet_health"])
+    response = JSONResponse(snap.full_snapshot())
+    payload = json.loads(response.body.decode("utf-8"))["fleet_health"]
+    assert payload["backups"]["available"] is True
+    assert [row["service"] for row in payload["deploys"]["rows"]] == ["example-good"]
+    assert "source" not in payload["deploys"]["rows"][0]
+    assert "detail" not in payload["deploys"]["rows"][0]
+
+
+@pytest.mark.parametrize("field", ["chain", "status", "source", "detail"])
+async def test_surrogate_backup_fields_cannot_break_snapshot(tmp_path, field):
+    write_backup(tmp_path, [backup_row(**{field: "example-\udfff"})])
+    (tmp_path / "deploy.tsv").write_text(line())
+    snap = SnapshotStore("example-host")
+    snap.update_path("fleet_health", (await collector(tmp_path).collect())["fleet_health"])
+    response = JSONResponse(snap.full_snapshot())
+    payload = json.loads(response.body.decode("utf-8"))["fleet_health"]
+    assert payload["backups"]["available"] is False
+    assert payload["deploys"]["available"] is True
+
+
+async def test_valid_unicode_names_survive_transport(tmp_path):
+    write_backup(tmp_path, [backup_row(chain="example-\u2603")])
+    path = tmp_path / "deploy.json"
+    path.write_text(json.dumps([json_drift(service="example-\U0001f600")]))
+    snap = SnapshotStore("example-host")
+    c = collector(tmp_path, deploy_drift_json_path=str(path))
+    snap.update_path("fleet_health", (await c.collect())["fleet_health"])
+    payload = json.loads(JSONResponse(snap.full_snapshot()).body)["fleet_health"]
+    assert payload["backups"]["rows"][0]["chain"] == "example-\u2603"
+    assert payload["deploys"]["rows"][0]["service"] == "example-\U0001f600"
