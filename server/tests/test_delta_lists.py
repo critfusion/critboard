@@ -263,22 +263,157 @@ def test_sibling_patch_then_child_removal_converges(root):
     assert q.get_nowait()[1]["lists"] == out["digests"]
 
 
+@pytest.mark.parametrize("path", (*PATHS, "beads.items"))
+def test_silent_list_write_replaces_root_and_restarts_deltas(path):
+    snap = SnapshotStore("h")
+    root, _, sub = path.partition(".")
+    before = ([{"id": str(i), "title": "a sufficiently long bead title"} for i in range(40)]
+              if path == "beads.items" else rows(path))
+    publish(snap, path, before)
+    # Another root must retain its baseline and stay eligible for suppression.
+    snap.update_sources({"alpha": {"ok": True}})
+    other_digests = {p: d for p, d in snap.list_digests().items() if p != path}
+    qa = snap.subscribe()
+    old = copy.deepcopy(snap.snapshot)
+    if sub:
+        snap.update_nested(root, sub, [], publish=False)
+    else:
+        snap.update_path(root, [], publish=False)
+    late = copy.deepcopy(snap.snapshot)
+    assert snap.list_digests() == other_digests
+    assert qa.empty()
+    snap.update_sources({"alpha": {"ok": True}})
+    assert qa.empty()
+    publish(snap, path, before)
+    patch = take(qa)
+    assert patch["paths"] == {root: snap.snapshot[root]}
+    for held in (old, late):
+        out = node({"data": held, "patch": patch, "paths": [path]})
+        assert out["ok"] and out["data"][root] == snap.snapshot[root]
+        assert out["digests"] == snap.list_digests()
+    changed = copy.deepcopy(before)
+    changed[0]["title"] = "changed"
+    publish(snap, path, changed)
+    assert path in take(qa)["deltas"]
+
+
+@pytest.mark.parametrize("root", ["sources", "usage"])
+@pytest.mark.parametrize("silent", ["nested", "whole"])
+@pytest.mark.parametrize("resume", ["root", "nested", "unchanged"])
+async def test_silent_write_two_clients_converge(root, silent, resume, tmp_path):
+    """Late snapshots and old streams must agree after the next publish."""
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi import FastAPI
+
+    from critdash.routes.snapshot import register
+
+    snap = SnapshotStore("h")
+    app = FastAPI()
+    config = SimpleNamespace(sources={}, layout_path=tmp_path / "layout.json")
+    register(app, SimpleNamespace(config=config, snap=snap))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                base_url="http://test") as http:
+        async def snapshot():
+            response = await http.get("/api/snapshot")
+            assert response.status_code == 200
+            return response.json()
+
+        initial = {"burn": 1}
+        if root == "usage":
+            initial["by_agent"] = rows("usage.by_agent", 12)
+        snap.update_path(root, copy.deepcopy(initial))
+        qa = snap.subscribe()
+        held_a = await snapshot()
+        assert held_a[root] == snap.snapshot[root]
+        seq = snap.seq
+        if silent == "nested":
+            snap.update_nested(root, "retired", 99, publish=False)
+        else:
+            snap.update_path(root, {**copy.deepcopy(initial), "retired": 99}, publish=False)
+        assert qa.empty() and snap.seq == seq
+        qb = snap.subscribe()
+        held_b = await snapshot()
+        assert held_b[root] == snap.snapshot[root] and held_b[root]["retired"] == 99
+        assert "retired" not in held_a[root]  # No event was sent to A.
+
+        if resume == "nested":
+            # A nested publish must carry the silently changed sibling too.
+            snap.update_nested(root, "burn", 2)
+        else:
+            final = copy.deepcopy(initial)
+            if resume == "root":
+                final["burn"] = 2
+            if root == "sources":
+                snap.update_sources(final)
+            else:
+                snap.update_path(root, final)
+        # Check convergence again on a following removal / list update, after
+        # the full replacement has rebuilt the ordinary diff baseline.
+        for step in range(2):
+            expected = copy.deepcopy(snap.snapshot[root])
+            patch_a, patch_b = take(qa), take(qb)
+            assert patch_a == patch_b
+            if step == 0:
+                assert patch_a["paths"] == {root: expected}
+                assert not patch_a.get("deltas")
+            snap.publish_resync()
+            event_a, resync = qa.get_nowait()
+            assert event_a == "resync" and qb.get_nowait() == (event_a, resync)
+            clients = []
+            for held in (held_a, held_b):
+                assert patch_a["seq"] == held["seq"] + 1
+                out = node({"data": held, "patch": patch_a, "paths": list(resync["lists"])})
+                assert out["ok"] and out["data"][root] == expected
+                assert out["digests"] == resync["lists"]
+                assert resync["seq"] == patch_a["seq"]
+                out["data"]["seq"] = patch_a["seq"]
+                clients.append(out["data"])
+            held_a, held_b = clients
+            if step == 0:
+                final = {k: v for k, v in expected.items() if k != "retired"}
+                final["burn"] = 3
+                if root == "usage":
+                    final["by_agent"][0]["total"] = 9
+                if root == "sources":
+                    snap.update_sources(final)
+                else:
+                    snap.update_path(root, final)
+
+
 @pytest.mark.parametrize("root", ["sources", "usage"])
 def test_randomized_root_writes_converge(root):
-    """Replay a fixed-seed store history through the real JS patch/delta consumer."""
+    """Replay 1,200 fixed-seed publish cycles with up to 16 snapshot clients.
+
+    Silent writes deliberately leave existing clients unchanged. A cycle may
+    contain silent writes and joins, then checks every client after publishing.
+    """
     import random
 
     rng = random.Random(73021)
     snap = SnapshotStore("h")
-    initial = copy.deepcopy(snap.snapshot)
+    initial = copy.deepcopy(snap.with_sync(dict(snap.full_snapshot())))
     q = snap.subscribe()
     history = []
-    counts = {"whole": 0, "nested": 0, "remove": 0, "delta": 0, "repeat": 0}
-    for step in range(400):
+    clients = 1
+    counts = dict.fromkeys(("whole", "nested", "remove", "delta", "repeat",
+                            "silent_whole", "silent_nested"), 0)
+    for step in range(1200):
         operation = rng.choice(list(counts))
         counts[operation] += 1
         value = copy.deepcopy(snap.snapshot[root])
-        if operation == "nested":
+        if operation.startswith("silent"):
+            if operation == "silent_whole":
+                snap.update_path(root, {"retired": step}, publish=False)
+            else:
+                snap.update_nested(root, "retired", step, publish=False)
+            assert q.empty()
+        joined = None
+        if clients < 16 and rng.random() < 0.08:
+            joined = copy.deepcopy(snap.with_sync(dict(snap.full_snapshot())))
+            clients += 1
+        if operation == "nested" or (operation.startswith("silent") and rng.getrandbits(1)):
             snap.update_nested(root, rng.choice(["burn", "budget", "extra"]), step)
         else:
             if operation == "whole":
@@ -306,9 +441,10 @@ def test_randomized_root_writes_converge(root):
         snap.publish_resync()
         event, resync = q.get_nowait()
         assert event == "resync"
-        history.append({"patches": patches, "resync": resync,
-                        "expected": copy.deepcopy(snap.snapshot[root])})
-    assert all(counts.values())
+        history.append({"patches": patches, "resync": resync, "joined": joined,
+                        "expected": copy.deepcopy(snap.snapshot[root]), "operation": operation})
+    assert all(counts.values()) and clients == 16
+    assert any(s["joined"] and s["operation"].startswith("silent") for s in history)
     if root == "usage":
         assert any(p.get("deltas") for step in history for p in step["patches"])
     result = subprocess.run(
@@ -317,18 +453,23 @@ import assert from 'node:assert/strict';
 import {applyDeltas, digestsFor} from './js/delta.js';
 import {setPath} from './js/utils.js';
 let raw = ''; for await (const chunk of process.stdin) raw += chunk;
-const {initial: data, history, root} = JSON.parse(raw);
-let seq = 0;
-for (const [index, {patches, resync, expected}] of history.entries()) {
-  for (const patch of patches) {
-    assert.equal(patch.seq, ++seq);
-    assert.ok(applyDeltas(data, patch.deltas), `step ${index}: invalid delta`);
-    for (const [path, value] of Object.entries(patch.paths)) setPath(data, path, value);
+const {initial, history, root} = JSON.parse(raw);
+const clients = [initial];
+for (const [index, {patches, resync, expected, joined}] of history.entries()) {
+  if (joined) clients.push(joined);
+  for (const [id, data] of clients.entries()) {
+    for (const patch of structuredClone(patches)) {
+      assert.equal(patch.seq, ++data.seq);
+      assert.ok(applyDeltas(data, patch.deltas), `step ${index} client ${id}: invalid delta`);
+      for (const [path, value] of Object.entries(patch.paths)) setPath(data, path, value);
+    }
+    assert.deepEqual(data[root], expected, `step ${index} client ${id}: stale client state`);
+    assert.equal(resync.seq, data.seq);
+    assert.deepEqual(digestsFor(data, Object.keys(resync.lists)), resync.lists,
+                     `step ${index} client ${id}: digest`);
   }
-  assert.deepEqual(data[root], expected, `step ${index}: stale client state`);
-  assert.equal(resync.seq, seq);
-  assert.deepEqual(digestsFor(data, Object.keys(resync.lists)), resync.lists, `step ${index}: digest`);
 }
+assert.equal(clients.length, 16);
 """], cwd=WEB, input=json.dumps({"initial": initial, "history": history, "root": root}),
         text=True, capture_output=True, timeout=20,
     )

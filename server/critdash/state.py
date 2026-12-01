@@ -153,6 +153,7 @@ class SnapshotStore:
         self._published: dict[str, int] = {}
         # Child keys clients hold, independent of hash/list cache invalidation.
         # A client may connect before the first publish and hold these defaults.
+        # An absent root means its client shape is unknown: replace it next time.
         self._children: dict[str, set[str]] = {
             root: set(value) for root, value in self.snapshot.items() if isinstance(value, dict)
         }
@@ -219,13 +220,23 @@ class SnapshotStore:
                 q.get_nowait()
             q.put_nowait(CLOSE_FRAME)
 
+    def _forget_published_root(self, root: str) -> None:
+        # Silent writes are snapshot-visible. Old streams and new snapshots can
+        # now differ, so no remembered baseline under this root is safe to use.
+        for cache in (self._published, self._lists):
+            for path in [p for p in cache if p == root or p.startswith(root + ".")]:
+                del cache[path]
+        self._children.pop(root, None)
+
     def _publish_patch(self, path: str, value: Any) -> None:
+        root, _, child = path.partition(".")
+        if child and root not in self._children:
+            path, value, child = root, self.snapshot[root], ""
         digest = hash(json.dumps(value))
         if self._published.get(path) == digest:
             return
         # a patch to "a" or "a.b" makes every other remembered hash under
         # root "a" untrustworthy: the client's copy no longer matches it
-        root, _, child = path.partition(".")
         for other in [k for k in self._published if k.split(".")[0] == root]:
             del self._published[other]
         # Only overlapping paths invalidate a list; a sibling (usage.burn)
@@ -258,6 +269,8 @@ class SnapshotStore:
                 self._publish_split(key, value, lists)
             else:
                 self._publish_patch(key, value)
+        else:
+            self._forget_published_root(key)
 
     def _publish_split(self, key: str, value: Any, lists: dict[str, Callable]) -> None:
         """One atomic patch: small siblings as paths, each large list as a
@@ -266,10 +279,10 @@ class SnapshotStore:
         deltas: dict[str, Any] = {}
         parts = {"": value} if isinstance(value, list) else value
         children = set(value) if isinstance(value, dict) else set()
-        replaced_root = bool(self._children.get(key, set()) - children)
+        replaced_root = key not in self._children or bool(self._children[key] - children)
         if replaced_root:
             # Ordinary path patches cannot delete a child. Replace the root
-            # when its shape shrinks, so removed lists/collectors disappear.
+            # when its shape shrinks or is unknown after a silent write.
             self._publish_patch(key, value)
             # Rebuild the child hashes and list digests below. The next tick
             # must still see this shape if another child disappears.
@@ -333,6 +346,8 @@ class SnapshotStore:
         self.touch()
         if publish:
             self._publish_patch(f"{top_key}.{sub_key}", value)
+        else:
+            self._forget_published_root(top_key)
 
     def set_version(self, value: Any, publish: bool = True) -> None:
         """Like update_path but emits a dedicated `event: version` SSE frame
@@ -342,6 +357,8 @@ class SnapshotStore:
         self.touch()
         if publish:
             self._publish("version", value)
+        else:
+            self._forget_published_root("version")
 
     def update_sources(self, sources: dict) -> None:
         self.snapshot["sources"] = sources

@@ -471,4 +471,46 @@ print(json.dumps(out))
   }
 });
 
+await test("old and late snapshot clients converge after silent writes without a refetch", async () => {
+  const result = spawnSync(process.env.PYTHON || "python3", ["-c", `
+import copy, json
+from critdash.state import SnapshotStore
+out = []
+for root in ("usage", "sources"):
+    for silent in ("nested", "whole"):
+        store = SnapshotStore("h")
+        value = {"burn": 1}
+        if root == "usage": value["by_agent"] = [{"agent_id": "demo", "window": "today"}]
+        store.update_path(root, copy.deepcopy(value))
+        early = copy.deepcopy(store.with_sync(dict(store.full_snapshot())))
+        if silent == "nested": store.update_nested(root, "retired", 99, publish=False)
+        else: store.update_path(root, {**copy.deepcopy(value), "retired": 99}, publish=False)
+        late = copy.deepcopy(store.with_sync(dict(store.full_snapshot())))
+        queue = store.subscribe()
+        value["burn"] = 2
+        if root == "sources": store.update_sources(value)
+        else: store.update_path(root, value)
+        store.publish_resync()
+        events = []
+        while not queue.empty(): events.append(queue.get_nowait())
+        out.append({"root": root, "early": early, "late": late, "events": events,
+                    "expected": store.snapshot[root]})
+print(json.dumps(out))
+`], { cwd: fileURLToPath(new URL("../../server", import.meta.url)), encoding: "utf8", timeout: 20000 });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  for (const {root, early, late, events, expected} of JSON.parse(result.stdout)) {
+    for (const snapshot of [early, late]) {
+      const r = rig(); r.stream.connect(); const es = r.sources[0];
+      es.emit("snapshot", snapshot);
+      for (const [event, data] of events) {
+        es.emit(event, data);
+        assert.deepEqual(r.data.cur[root], expected);
+      }
+      await tick();
+      assert.equal(r.log.match, 1);
+      assert.equal(r.fetches.length, 0);
+    }
+  }
+});
+
 console.log(`${passed} passed`);

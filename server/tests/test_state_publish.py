@@ -419,3 +419,24 @@ def test_split_list_removal_does_not_leave_a_stale_client_list():
     snap.update_path("usage", remaining)
     assert take_source_patch(q)["paths"] == {"usage": remaining}
     assert "usage.by_project" not in snap.list_digests()
+
+
+def test_silent_whole_write_forgets_even_an_identical_root_hash():
+    snap = SnapshotStore("h")
+    snap.update_path("custom", {"burn": 1})
+    q = snap.subscribe()
+    snap.update_path("custom", {"retired": 99}, publish=False)
+    assert q.empty()
+    snap.update_path("custom", {"burn": 1})
+    assert _drain(q) == [("patch", {"paths": {"custom": {"burn": 1}}, "seq": 2})]
+
+
+def test_silent_version_write_invalidates_generic_patch_baseline():
+    snap = SnapshotStore("h")
+    snap.update_path("version", {"build": "old"})
+    q = snap.subscribe()
+    before_aux = snap.aux_rev()
+    snap.set_version({"build": "new", "retired": 99}, publish=False)
+    assert q.empty() and snap.aux_rev() != before_aux
+    snap.update_path("version", {"build": "old"})
+    assert _drain(q) == [("patch", {"paths": {"version": {"build": "old"}}, "seq": 2})]
