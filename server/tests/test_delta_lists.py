@@ -145,7 +145,11 @@ def test_duplicate_on_either_side_falls_back_and_recovers(path):
     for items in (unique, duplicate, unique, duplicate):
         publish(snap, path, items)
         msg = take(q)
-        assert msg["paths"][path] == items and "deltas" not in msg
+        root, _, sub = path.partition(".")
+        # The first partial usage publish removes default children, so it
+        # replaces the root. Later duplicates replace just the list.
+        sent = msg["paths"][root][sub] if sub and root in msg["paths"] else msg["paths"][path]
+        assert sent == items and "deltas" not in msg
         assert snap.list_digests() == {path: list_digest([_canon(i) for i in items])}
         publish(snap, path, items)
         assert q.empty()
@@ -230,3 +234,152 @@ def test_consecutive_root_child_removals_converge(root):
         assert resync["lists"] == out["digests"]
         if root == "usage":
             assert set(resync["lists"]) == {f"usage.{k}" for k in value if k.startswith("by_")}
+
+
+@pytest.mark.parametrize("root", ["sources", "usage"])
+def test_sibling_patch_then_child_removal_converges(root):
+    snap = SnapshotStore("h")
+    value = ({"alpha": {"ok": True}, "burn": 1, "budget": 2} if root == "sources" else
+             {"by_agent": rows("usage.by_agent"), "burn": 1, "budget": 2})
+    if root == "sources":
+        snap.update_sources(value)
+    else:
+        snap.update_path(root, value)
+    held = copy.deepcopy(snap.snapshot)
+    q = snap.subscribe()
+    snap.update_nested(root, "burn", 3)
+    out = node({"data": held, "patch": take(q), "paths": []})
+    value = {k: v for k, v in snap.snapshot[root].items() if k != "budget"}
+    if root == "sources":
+        snap.update_sources(value)
+    else:
+        snap.update_path(root, value)
+    assert not q.empty(), "the removal must send a root replacement"
+    patch = take(q)
+    assert patch["paths"] == {root: value}
+    out = node({"data": out["data"], "patch": patch, "paths": list(snap.list_digests())})
+    assert out["ok"] and out["data"][root] == snap.snapshot[root]
+    snap.publish_resync()
+    assert q.get_nowait()[1]["lists"] == out["digests"]
+
+
+@pytest.mark.parametrize("root", ["sources", "usage"])
+def test_randomized_root_writes_converge(root):
+    """Replay a fixed-seed store history through the real JS patch/delta consumer."""
+    import random
+
+    rng = random.Random(73021)
+    snap = SnapshotStore("h")
+    initial = copy.deepcopy(snap.snapshot)
+    q = snap.subscribe()
+    history = []
+    counts = {"whole": 0, "nested": 0, "remove": 0, "delta": 0, "repeat": 0}
+    for step in range(400):
+        operation = rng.choice(list(counts))
+        counts[operation] += 1
+        value = copy.deepcopy(snap.snapshot[root])
+        if operation == "nested":
+            snap.update_nested(root, rng.choice(["burn", "budget", "extra"]), step)
+        else:
+            if operation == "whole":
+                value = {k: rng.randrange(10) for k in ["burn", "budget", "extra"] if rng.getrandbits(1)}
+                if root == "usage" and rng.getrandbits(1):
+                    value["by_agent"] = rows("usage.by_agent", 12)
+            elif operation == "remove" and value:
+                del value[rng.choice(list(value))]
+            elif operation == "delta":
+                if root == "usage":
+                    if not value.get("by_agent"):
+                        value["by_agent"] = rows("usage.by_agent", 12)
+                    value["by_agent"][0]["total"] = step
+                else:
+                    value["burn"] = step
+            if root == "sources" and operation != "whole":
+                snap.update_sources(value)
+            else:
+                snap.update_path(root, value)
+        patches = []
+        while not q.empty():
+            event, patch = q.get_nowait()
+            assert event == "patch"
+            patches.append(copy.deepcopy(patch))
+        snap.publish_resync()
+        event, resync = q.get_nowait()
+        assert event == "resync"
+        history.append({"patches": patches, "resync": resync,
+                        "expected": copy.deepcopy(snap.snapshot[root])})
+    assert all(counts.values())
+    if root == "usage":
+        assert any(p.get("deltas") for step in history for p in step["patches"])
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", """
+import assert from 'node:assert/strict';
+import {applyDeltas, digestsFor} from './js/delta.js';
+import {setPath} from './js/utils.js';
+let raw = ''; for await (const chunk of process.stdin) raw += chunk;
+const {initial: data, history, root} = JSON.parse(raw);
+let seq = 0;
+for (const [index, {patches, resync, expected}] of history.entries()) {
+  for (const patch of patches) {
+    assert.equal(patch.seq, ++seq);
+    assert.ok(applyDeltas(data, patch.deltas), `step ${index}: invalid delta`);
+    for (const [path, value] of Object.entries(patch.paths)) setPath(data, path, value);
+  }
+  assert.deepEqual(data[root], expected, `step ${index}: stale client state`);
+  assert.equal(resync.seq, seq);
+  assert.deepEqual(digestsFor(data, Object.keys(resync.lists)), resync.lists, `step ${index}: digest`);
+}
+"""], cwd=WEB, input=json.dumps({"initial": initial, "history": history, "root": root}),
+        text=True, capture_output=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("root", ["sources", "usage"])
+@pytest.mark.parametrize("write", ["whole", "nested", "split", "silent"])
+def test_each_write_path_preserves_child_removal_detection(root, write):
+    snap = SnapshotStore("h")
+    snap.update_path(root, {})
+    held = copy.deepcopy(snap.snapshot)
+    q = snap.subscribe()
+    if write == "whole":
+        snap.update_path(root, {"retired": 1, "burn": 1})
+    elif write == "nested":
+        snap.update_nested(root, "retired", 1)
+    else:
+        if root == "sources":
+            snap.update_sources({"retired": 1, "burn": 1})
+        else:
+            snap.update_path(root, {"retired": 1, "by_agent": rows("usage.by_agent")})
+    while not q.empty():
+        held = node({"data": held, "patch": q.get_nowait()[1], "paths": []})["data"]
+    if write == "silent":
+        # A silent server write cannot erase what existing clients still hold.
+        snap.update_path(root, {}, publish=False)
+        snap.update_nested(root, "burn", 2, publish=False)
+        assert q.empty()
+    final = {"burn": 2} if root == "sources" else {"by_agent": rows("usage.by_agent")}
+    if root == "sources":
+        snap.update_sources(final)
+    else:
+        snap.update_path(root, final)
+    patch = take(q)
+    assert patch["paths"] == {root: final}
+    out = node({"data": held, "patch": patch, "paths": list(snap.list_digests())})
+    assert out["ok"] and out["data"][root] == snap.snapshot[root]
+    snap.publish_resync()
+    assert q.get_nowait()[1]["lists"] == out["digests"]
+
+
+def test_initial_snapshot_children_are_removed_by_first_publish():
+    snap = SnapshotStore("h")
+    held = copy.deepcopy(snap.full_snapshot())
+    q = snap.subscribe()
+    final = {"by_agent": rows("usage.by_agent")}
+    snap.update_path("usage", final)
+    patch = take(q)
+    assert patch["paths"] == {"usage": final}
+    out = node({"data": held, "patch": patch, "paths": list(snap.list_digests())})
+    assert out["ok"] and out["data"]["usage"] == final
+    snap.publish_resync()
+    assert q.get_nowait()[1]["lists"] == out["digests"]

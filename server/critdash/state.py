@@ -150,6 +150,11 @@ class SnapshotStore:
         # hold that value). Hashing the JSON, not comparing objects, so a
         # collector that mutates and re-returns one dict is still seen.
         self._published: dict[str, int] = {}
+        # Child keys clients hold, independent of hash/list cache invalidation.
+        # A client may connect before the first publish and hold these defaults.
+        self._children: dict[str, set[str]] = {
+            root: set(value) for root, value in self.snapshot.items() if isinstance(value, dict)
+        }
         # Counts every patch sent. Patch events carry it, so a client can see
         # a gap; the resync event carries it, so a client that is current
         # needs no full snapshot.
@@ -219,7 +224,7 @@ class SnapshotStore:
             return
         # a patch to "a" or "a.b" makes every other remembered hash under
         # root "a" untrustworthy: the client's copy no longer matches it
-        root = path.split(".")[0]
+        root, _, child = path.partition(".")
         for other in [k for k in self._published if k.split(".")[0] == root]:
             del self._published[other]
         # Only overlapping paths invalidate a list; a sibling (usage.burn)
@@ -228,6 +233,10 @@ class SnapshotStore:
                       if k == path or k.startswith(path + ".") or path.startswith(k + ".")]:
             del self._lists[other]
         self._published[path] = digest
+        if child:
+            self._children.setdefault(root, set()).add(child.split(".")[0])
+        else:
+            self._children[root] = set(value) if isinstance(value, dict) else set()
         self.seq += 1
         self._publish("patch", {"paths": {path: value}, "seq": self.seq})
 
@@ -255,10 +264,8 @@ class SnapshotStore:
         paths: dict[str, Any] = {}
         deltas: dict[str, Any] = {}
         parts = {"": value} if isinstance(value, list) else value
-        part_paths = {f"{key}.{sub}" if sub else key for sub in parts}
-        previous_paths = {p for p in self._published.keys() | self._lists.keys()
-                          if p.startswith(key + ".")}
-        replaced_root = bool(previous_paths - part_paths)
+        children = set(value) if isinstance(value, dict) else set()
+        replaced_root = bool(self._children.get(key, set()) - children)
         if replaced_root:
             # Ordinary path patches cannot delete a child. Replace the root
             # when its shape shrinks, so removed lists/collectors disappear.
@@ -291,6 +298,7 @@ class SnapshotStore:
             else:
                 paths[path] = items
             self._lists[path] = (ids, canon)
+        self._children[key] = children
         if replaced_root or (not paths and not deltas):
             return
         self.seq += 1
