@@ -257,6 +257,7 @@ async def test_bad_newest_block_does_not_revive_old_services(tmp_path):
 async def test_bad_json_row_cannot_hide_other_services(tmp_path):
     path = tmp_path / "deploy.json"
     path.write_text(json.dumps([json_drift(state="bad-state"), json_drift(service="example-second")]))
-    section = (await collector(tmp_path, deploy_drift_json_path=str(path)).collect())["fleet_health"]["deploys"]
+    c = collector(tmp_path, deploy_drift_json_path=str(path))
+    section = (await c.collect())["fleet_health"]["deploys"]
     assert section["available"] is True
     assert [r["service"] for r in section["rows"]] == ["example-second"]

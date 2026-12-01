@@ -13,7 +13,7 @@ from .. import quota
 from .. import settings as settings_mod
 from ..config import DASHBOARD_ROOT
 from ..config_schema import validate_layout, validate_theme
-from ..modules import module_config
+from ..modules import KNOWN_MODULES, module_config
 from . import Deps
 from ._common import _atomic_write_json, _check_config_writes_allowed, _read_config_body, _safe_config_path
 
@@ -79,8 +79,22 @@ def register(app: FastAPI, d: Deps) -> None:
             raise HTTPException(status_code=400, detail={"errors": errors})
         path = _safe_config_path(config.layout_path, config.config_dir)
         try:
+            if path.exists():
+                with path.open() as f:
+                    stored = json.load(f)
+                posted_ids = {p["id"] for p in body["panels"]}
+                # GET may omit inactive modules. An unrelated Settings save
+                # must not delete their saved geometry, visibility or options.
+                for panel in stored.get("panels", []):
+                    kind = panel.get("type")
+                    if (kind in KNOWN_MODULES and module_config(config.sources, kind) is None
+                            and panel["id"] not in posted_ids):
+                        body["panels"].append(panel)
+                errors = validate_layout(body)
+                if errors:
+                    raise HTTPException(status_code=400, detail={"errors": errors})
             _atomic_write_json(path, body)
-        except OSError:
+        except (OSError, ValueError):
             # Never echo a filesystem path back to the browser (briefing's
             # security section) -- the real path/errno only goes to the log.
             logger.exception("failed to write config/layout.json")

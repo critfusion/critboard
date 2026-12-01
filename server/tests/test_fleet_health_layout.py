@@ -1,10 +1,14 @@
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from critdash.config import DASHBOARD_ROOT
-from critdash.routes.config import _fleet_health_layout
+from critdash.config import DASHBOARD_ROOT, Config
+from critdash.modules import KNOWN_MODULES
+from critdash.routes.config import _fleet_health_layout, register
 
 
 @pytest.mark.parametrize('enabled', [False, 'true', 1, None])
@@ -46,3 +50,63 @@ def test_injected_card_fits_narrow_custom_grid():
     result = _fleet_health_layout(layout, {"modules": {"fleet_health": {"enabled": True}}})
     assert validate_layout(result) == []
     assert result["panels"][-1]["w"] == 4
+
+
+@pytest.fixture
+def layout_api(tmp_path):
+    config = Config(config_dir=tmp_path, sources={"allow_config_writes": True})
+    app = FastAPI()
+    register(app, SimpleNamespace(config=config, snap=None))
+    with TestClient(app) as client:
+        yield client, config
+
+
+def saved_layout(module="fleet_health"):
+    return {"version": 1, "title": "Example board",
+            "grid": {"columns": 12, "row_height": 80, "gap": 14},
+            "panels": [
+                {"id": "other", "type": "stat_row", "x": 0, "y": 0, "w": 4, "h": 2},
+                {"id": "custom-health", "type": module, "title": "Custom status", "hidden": True,
+                 "x": 2, "y": 6, "w": 5, "h": 3, "mobile": {"order": 7}, "options": {"custom": True}},
+            ]}
+
+
+@pytest.mark.parametrize("module", KNOWN_MODULES)
+def test_disabled_panel_survives_unrelated_save(layout_api, module):
+    client, config = layout_api
+    config.sources["modules"] = {module: {"enabled": True}}
+    original = saved_layout(module)
+    assert client.post("/api/config/layout", json=original).status_code == 200
+    config.sources["modules"][module]["enabled"] = False
+    posted = client.get("/api/config/layout").json()
+    if module == "fleet_health":
+        assert all(p["type"] != module for p in posted["panels"])
+    # Other modules may gain filtered panels too: the writer must preserve them.
+    posted["panels"] = [p for p in posted["panels"] if p["type"] != module]
+    posted["title"] = "Edited title"
+    assert client.post("/api/config/layout", json=posted).status_code == 200
+    stored = json.loads(config.layout_path.read_text())
+    assert stored["title"] == "Edited title"
+    assert stored["panels"] == original["panels"]
+    config.sources["modules"][module]["enabled"] = True
+    restored = client.get("/api/config/layout").json()
+    assert restored["panels"] == original["panels"]
+
+
+def test_disabled_panel_merge_by_id_does_not_duplicate(layout_api):
+    client, config = layout_api
+    doc = saved_layout()
+    assert client.post("/api/config/layout", json=doc).status_code == 200
+    doc["panels"][-1]["title"] = "Explicit edit"
+    assert client.post("/api/config/layout", json=doc).status_code == 200
+    assert json.loads(config.layout_path.read_text()) == doc
+
+
+def test_merged_disabled_panel_must_still_fit_grid(layout_api):
+    client, config = layout_api
+    doc = saved_layout()
+    assert client.post("/api/config/layout", json=doc).status_code == 200
+    edited = client.get("/api/config/layout").json()
+    edited["grid"]["columns"] = 4
+    assert client.post("/api/config/layout", json=edited).status_code == 400
+    assert json.loads(config.layout_path.read_text()) == doc
