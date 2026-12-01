@@ -256,6 +256,7 @@ def _usage_fields(session: str | None, usage_by_session: dict, kind: str | None 
 
 def _build_herdr_agent(raw: dict, worktrees: list[dict], host: str, usage_by_session: dict) -> dict:
     session = (raw.get("agent_session") or {}).get("value")
+    pane = raw.get("pane_id")
     cwd = raw.get("cwd") or raw.get("foreground_cwd")
     status = _map_status(raw.get("agent_status"))
     wt = best_worktree_match(cwd, worktrees, host=host) if cwd else None
@@ -272,7 +273,7 @@ def _build_herdr_agent(raw: dict, worktrees: list[dict], host: str, usage_by_ses
         "cwd_short": short_cwd(cwd),
         "repo": repo,
         "branch": wt.get("branch") if wt else None,
-        "pane": raw.get("pane_id"),
+        "pane": pane,
         "workspace": raw.get("workspace_id"),
         "title": title,
         "label": agent_label(repo=repo, cwd=cwd, title=title, kind=kind),
@@ -289,8 +290,9 @@ def _build_herdr_agent(raw: dict, worktrees: list[dict], host: str, usage_by_ses
         "host": host,
         "stale": False,
         "source": "herdr",
-        # internal, stripped before appending to _status_since bookkeeping ID
-        "_status_key": session or cwd,
+        # In-memory only: isolate sessionless panes sharing a cwd. A tuple
+        # avoids collisions with session/cwd strings and delimiter-bearing IDs.
+        "_status_key": session or ((host, pane) if pane else cwd),
         "_event_desc": f"{kind} {status} ({title or cwd})",
     }
 
@@ -537,7 +539,7 @@ class AgentsCollector(BaseCollector):
         self.codex_dir = codex_dir
         self.grok_dir = grok_dir
         self.cursor_dir = cursor_dir
-        self._status_since: dict[str, tuple[str, str]] = {}
+        self._status_since: dict[str | tuple[str, str], tuple[str, str]] = {}
         # Per-transcript-path incremental scan state for the session-bead
         # extractor (see bead_sessions.py) -- one shared dict across all
         # sessions, since each entry is already keyed by absolute path.
